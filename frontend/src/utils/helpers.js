@@ -1,0 +1,260 @@
+/**
+ * Shared formatting, clipboard, and browser voice-capability helpers
+ * for the REX_VoiceAgent Browser Voice Calling console.
+ */
+
+const STORAGE_KEY_VOICE_SETTINGS = "rex_browser_voice_settings";
+
+export const DEFAULT_VOICE_SETTINGS = {
+  autoSpeakReplies: true,
+  speechRate: 1.0,
+  englishVoiceURI: "",
+  tamilVoiceURI: "",
+  hindiVoiceURI: "",
+};
+
+export function formatTimestamp(date = new Date()) {
+  return new Intl.DateTimeFormat("en-US", {
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(date);
+}
+
+export function formatCallDuration(totalSeconds = 0) {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = String(Math.floor(safe / 60)).padStart(2, "0");
+  const secs = String(safe % 60).padStart(2, "0");
+  return `${mins}:${secs}`;
+}
+
+export async function copyToClipboard(text) {
+  if (!navigator?.clipboard?.writeText) {
+    return false;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getSpeechRecognitionConstructor() {
+  if (typeof window === "undefined") return null;
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+export function isSpeechSynthesisSupported() {
+  return (
+    typeof window !== "undefined" &&
+    "speechSynthesis" in window &&
+    typeof window.SpeechSynthesisUtterance !== "undefined"
+  );
+}
+
+export function loadVoiceSettings() {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY_VOICE_SETTINGS);
+    if (!raw) return { ...DEFAULT_VOICE_SETTINGS };
+    const parsed = JSON.parse(raw);
+    return {
+      ...DEFAULT_VOICE_SETTINGS,
+      ...parsed,
+      speechRate:
+        typeof parsed.speechRate === "number"
+          ? Math.min(1.5, Math.max(0.7, parsed.speechRate))
+          : DEFAULT_VOICE_SETTINGS.speechRate,
+    };
+  } catch {
+    return { ...DEFAULT_VOICE_SETTINGS };
+  }
+}
+
+export function saveVoiceSettings(nextSettings) {
+  const merged = {
+    ...DEFAULT_VOICE_SETTINGS,
+    ...nextSettings,
+  };
+  try {
+    window.localStorage.setItem(STORAGE_KEY_VOICE_SETTINGS, JSON.stringify(merged));
+  } catch {
+    // Ignore storage errors
+  }
+  return merged;
+}
+
+/**
+ * Normalize speech text across English, Tamil, Tanglish, and Hindi scripts
+ * for echo detection and duplicate transcript filtering.
+ */
+export function normalizeSpeechText(text = "") {
+  return String(text)
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Determine whether a SpeechRecognition candidate is likely speaker echo from
+ * REX's own TTS playback (or within a short post-TTS acoustic tail window).
+ */
+export function isLikelySelfEcho(
+  candidateText,
+  spokenText,
+  { isSpeaking = false, lastSpeechEndedAt = 0, now = Date.now(), echoTailMs = 700 } = {}
+) {
+  const withinEchoWindow = isSpeaking || (lastSpeechEndedAt > 0 && now - lastSpeechEndedAt <= echoTailMs);
+  if (!withinEchoWindow) {
+    return false;
+  }
+
+  const candidate = normalizeSpeechText(candidateText);
+  const spoken = normalizeSpeechText(spokenText);
+  if (!candidate || !spoken) {
+    return false;
+  }
+
+  if (candidate.length >= 3 && spoken.includes(candidate)) {
+    return true;
+  }
+
+  const candidateWords = candidate.split(" ").filter(Boolean);
+  const spokenWordSet = new Set(spoken.split(" ").filter(Boolean));
+  if (candidateWords.length === 0) {
+    return false;
+  }
+
+  if (candidateWords.length === 1) {
+    return candidateWords[0].length >= 4 && spokenWordSet.has(candidateWords[0]);
+  }
+
+  const matchedCount = candidateWords.filter((word) => spokenWordSet.has(word)).length;
+  return matchedCount / candidateWords.length >= 0.65;
+}
+
+/**
+ * Decide whether incoming speech (interim or final) should trigger barge-in
+ * interruption of active AI TTS or an in-flight backend request.
+ */
+export function evaluateBargeIn({
+  candidateText,
+  isSpeaking = false,
+  isProcessing = false,
+  spokenText = "",
+  lastSpeechEndedAt = 0,
+  speechStartedAt = 0,
+  now = Date.now(),
+} = {}) {
+  const trimmed = String(candidateText || "").trim();
+  if (trimmed.length < 2) {
+    return { shouldInterrupt: false, reason: "too_short" };
+  }
+
+  if (!isSpeaking && !isProcessing) {
+    return { shouldInterrupt: false, reason: "not_interruptible" };
+  }
+
+  // Ignore brief initial transient acoustic clicks in the first 250ms of TTS start
+  if (isSpeaking && speechStartedAt > 0 && now - speechStartedAt < 250 && trimmed.length < 5) {
+    return { shouldInterrupt: false, reason: "echo" };
+  }
+
+  if (isLikelySelfEcho(trimmed, spokenText, { isSpeaking, lastSpeechEndedAt, now })) {
+    return { shouldInterrupt: false, reason: "echo" };
+  }
+
+  return { shouldInterrupt: true, reason: "barge_in" };
+}
+
+/**
+ * Guard against duplicate final transcripts emitted by browser SpeechRecognition.
+ */
+export function isDuplicateVoiceUtterance(
+  text,
+  lastSubmitted,
+  windowMs = 1800,
+  now = Date.now()
+) {
+  if (!lastSubmitted || !lastSubmitted.text) return false;
+  const normalized = normalizeSpeechText(text);
+  const previous = normalizeSpeechText(lastSubmitted.text);
+  if (!normalized || normalized !== previous) return false;
+  return now - (lastSubmitted.time || 0) <= windowMs;
+}
+
+const TANGLISH_CUE_WORDS = new Set([
+  "vanakkam", "vanakam", "nandri", "nanri", "enna", "epdi", "eppadi", "eppo",
+  "eppothu", "enga", "engae", "inga", "inge", "anga", "ange", "yaar", "yaaru",
+  "ethu", "edhu", "idhu", "ithu", "naan", "neenga", "namma", "enaku", "enakku",
+  "ungaluku", "ungalukku", "ennoda", "ungaloda", "unga", "illa", "illai", "aama",
+  "sari", "seri", "romba", "konjam", "venum", "vendum", "venuma", "iruku",
+  "irukku", "iruka", "irukka", "irukinga", "irukkinga", "irukum", "irukuma",
+  "pannu", "pannunga", "panunga", "panren", "panrathu", "pannalama", "panlam",
+  "sollu", "sollunga", "solunga", "solringa", "kudunga", "kodunga", "pesunga",
+  "theriyum", "theriyala", "teriyum", "teriyuma", "teriyala", "aagala", "varala",
+  "varla", "pathi", "pathina", "pannanga", "niruvanam", "sevai", "sevaigal",
+  "mugavari", "velai", "thittam", "evlo", "evvalavu", "ethana", "nanba", "vaanga",
+  "ponga", "thaan", "dhaan", "innum", "ippo", "appo", "apram", "thevai",
+]);
+
+const NEUTRAL_DOMAIN_WORDS = new Set([
+  "i", "net", "inet", "rex", "ceo", "md", "vp", "ai", "ml", "ui", "ux",
+  "iso", "hq", "corpzee", "inetcsc", "cctv", "sd", "wan", "iot", "api",
+  "csc", "sbi", "npci", "uidai", "eci", "chennai", "bangalore", "trichy",
+  "kannur", "sultanpur", "chitrakoot", "arumbakkam", "tamil", "india",
+  "gajapathy", "chakaravarthy", "prabakar", "ok", "okay", "hi", "hello",
+]);
+
+const TANGLISH_PHRASE_PATTERNS = [
+  /\ben\s+(?:order|parcel|package|refund|panam|kaasu|product|item|delivery|status)\b/i,
+  /\b(?:order|cancel|help|track|check|return|refund|delivery)\s+panna\b/i,
+  /\b(?:late|delay|damage)\s+(?:aaguthu|aagala|aachu|aayiduchu|irukku|iruku)\b/i,
+  /\bunga\s+(?:order|service|support|team|delivery|office|company)\b/i,
+  /\b(?!(?:a|de|o)-la\b)[a-z]{3,}-(?:la|ku|oda|nu|kitta)\b/i,
+];
+
+/**
+ * Detect dominant language ('tamil', 'hindi', 'tanglish', or 'english') directly
+ * from the actual transcribed or typed user message rather than UI locale defaults.
+ */
+export function detectTranscriptLanguage(text = "") {
+  const input = String(text || "").trim();
+  if (!input) return "english";
+
+  const tamilWords = input.match(/[\u0B80-\u0BFF]+/g) || [];
+  const hindiWords = input.match(/[\u0900-\u097F]+/g) || [];
+  const latinWords = (input.match(/[a-zA-Z]+/g) || []).map((w) => w.toLowerCase());
+
+  const tanglishHits =
+    latinWords.filter((w) => TANGLISH_CUE_WORDS.has(w)).length +
+    TANGLISH_PHRASE_PATTERNS.filter((re) => re.test(input)).length;
+
+  const englishProseHits = latinWords.filter(
+    (w) => w.length > 1 && !TANGLISH_CUE_WORDS.has(w) && !NEUTRAL_DOMAIN_WORDS.has(w)
+  ).length;
+
+  const taCount = tamilWords.length;
+  const hiCount = hindiWords.length;
+
+  if (taCount > 0 || hiCount > 0) {
+    if (taCount >= hiCount && taCount > 0) {
+      if ((taCount === 1 && englishProseHits >= 4) || (englishProseHits >= taCount * 4 && englishProseHits >= 6)) {
+        return "english";
+      }
+      return "tamil";
+    }
+    if ((hiCount === 1 && englishProseHits >= 4) || (englishProseHits >= hiCount * 4 && englishProseHits >= 6)) {
+      return "english";
+    }
+    return "hindi";
+  }
+
+  if (tanglishHits >= 2 || (tanglishHits === 1 && englishProseHits <= 5)) {
+    return "tanglish";
+  }
+
+  return "english";
+}
+
