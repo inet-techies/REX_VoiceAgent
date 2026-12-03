@@ -28,10 +28,12 @@ export default function Sidebar({
 }) {
   const isOnline = health?.reachable === true;
   const isConfigured = health?.aiConfigured !== false;
+  const isAiReachable =
+    (health?.aiServiceReachable ?? health?.colabReachable) !== false;
 
   const statusDotClass = !isOnline
     ? "bg-rose-400"
-    : !isConfigured
+    : !isConfigured || !isAiReachable
     ? "bg-amber-400"
     : "bg-emerald-400";
 
@@ -39,13 +41,15 @@ export default function Sidebar({
     ? "Service Offline"
     : !isConfigured
     ? "Setup Incomplete"
+    : !isAiReachable
+    ? "AI Service Offline"
     : "REX Engine Ready";
 
   const statusSubtitle = !isOnline
-    ? "Voice server unavailable"
-    : health?.aiModel
-    ? health.aiModel
-    : `Mode: ${health.aiMode}`;
+    ? "Server disconnected"
+    : !isAiReachable
+    ? "Start AI service to chat"
+    : "Ready to assist";
 
   return (
     <>
@@ -168,16 +172,9 @@ export default function Sidebar({
               </button>
             </div>
 
-            <p className="mt-1.5 truncate font-mono text-[11px] text-slate-400">
+            <p className="mt-1.5 truncate text-[11px] text-slate-400">
               {statusSubtitle}
             </p>
-
-            {health?.latencyMs != null && (
-              <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
-                <span>Ping latency</span>
-                <span className="text-slate-300">{health.latencyMs} ms</span>
-              </div>
-            )}
           </div>
         </div>
       </aside>

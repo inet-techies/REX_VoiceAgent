@@ -1,26 +1,36 @@
-# Secrets and environment files
+# Environment & secrets
 .env
 .env.*
 !.env.example
 
-# Python virtual environments
+# Python virtual environments & bytecode caches
 venv/
 .venv/
 env/
-
-# Python cache & bytecode
 __pycache__/
 *.py[cod]
 *$py.class
 
-# Local SQLite database files
+# Large local GGUF model weights & partial downloads (tracked via .gitkeep only)
+ai-service/models/*.gguf
+ai-service/models/*.bin
+ai-service/models/*.safetensors
+ai-service/models/*.part
+
+# Frontend dependencies & build artifacts
+frontend/node_modules/
+frontend/dist/
+node_modules/
+dist/
+
+# Local SQLite databases
 database/*.db
 database/*.sqlite
 database/*.sqlite3
 
-# Editor, backups, and OS files
+# Logs, backups, IDE & OS metadata
+*.log
 .backups/
 .vscode/
 .DS_Store
 Thumbs.db
-

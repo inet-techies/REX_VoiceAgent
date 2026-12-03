@@ -1,28 +1,27 @@
 """
-main.py - FastAPI Application Entry Point for REX_VoiceAgent
+main.py - FastAPI Gateway Server for REX_VoiceAgent
 
-This module defines the REST API server for REX_VoiceAgent:
-- GET  /         : Friendly API overview with links to /health and /docs
-- GET  /health   : Health-check endpoint showing AI mode and configuration status
-- POST /chat     : Multilingual customer-support endpoint (English, Tamil, Tanglish)
-
-Run from the REX_VoiceAgent root directory on Windows:
-    uvicorn backend.main:app --reload --port 8001
+Routes:
+- GET  /         : API summary
+- GET  /health   : Gateway, AI provider, and in-RAM knowledge base readiness
+- POST /chat     : Multilingual customer query endpoint
 """
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
+import os
+from pathlib import Path
 from typing import Any, List, Optional
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
-# Support running from either the project root (`uvicorn backend.main:app`)
-# or inside the backend folder (`uvicorn main:app`).
 try:
     from backend.ai_engine import (
         MAX_MESSAGE_LENGTH,
@@ -33,13 +32,14 @@ try:
         AIServiceUnavailableError,
         AITimeoutError,
         InvalidInputError,
-        check_gemma_health,
+        check_ai_health,
         generate_ai_response,
         get_active_model_name,
         get_ai_mode,
         is_ai_configured,
         normalize_language,
     )
+    from backend.knowledge_base import kb_retriever
 except ImportError:
     from ai_engine import (
         MAX_MESSAGE_LENGTH,
@@ -50,17 +50,17 @@ except ImportError:
         AIServiceUnavailableError,
         AITimeoutError,
         InvalidInputError,
-        check_gemma_health,
+        check_ai_health,
         generate_ai_response,
         get_active_model_name,
         get_ai_mode,
         is_ai_configured,
         normalize_language,
     )
+    from knowledge_base import kb_retriever
 
-# ---------------------------------------------------------------------------
-# Logging Configuration
-# ---------------------------------------------------------------------------
+ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(dotenv_path=ROOT_DIR / ".env", override=False)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -69,78 +69,67 @@ logging.basicConfig(
 logger = logging.getLogger("rex_voice_agent.api")
 
 
-# ---------------------------------------------------------------------------
-# FastAPI App Initialization
-# ---------------------------------------------------------------------------
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    kb_retriever.load_once()
+    yield
+
 
 app = FastAPI(
     title="REX_VoiceAgent API",
-    description=(
-        "AI-powered multilingual customer support API supporting "
-        "English, Tamil, Tanglish, and Hindi."
-    ),
-    version="0.3.0",
+    description="Multilingual AI voice assistant gateway supporting English, Tamil, Tanglish, and Hindi.",
+    version="1.0.0",
+    lifespan=lifespan,
     docs_url="/docs",
     redoc_url="/redoc",
 )
 
-# Allow local React development servers to call this API once the frontend is added.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
+_frontend_port = os.getenv("FRONTEND_PORT", "5173").strip() or "5173"
+_raw_cors = os.getenv("CORS_ORIGINS", "").strip()
+_allowed_origins = (
+    [origin.strip() for origin in _raw_cors.split(",") if origin.strip()]
+    if _raw_cors
+    else [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+        f"http://localhost:{_frontend_port}",
+        f"http://127.0.0.1:{_frontend_port}",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    ]
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-# ---------------------------------------------------------------------------
-# Pydantic Request & Response Models (Schemas)
-# ---------------------------------------------------------------------------
-
 class HealthResponse(BaseModel):
-    """Schema returned by the GET /health endpoint."""
-
-    status: str = Field(..., examples=["healthy"])
-    service: str = Field(..., examples=["REX_VoiceAgent Backend"])
-    version: str = Field(..., examples=["0.3.0"])
-    ai_mode: str = Field(..., examples=["gemma"])
-    ai_model: Optional[str] = Field(default=None, examples=["google/gemma-3-4b-it"])
-    ai_configured: bool = Field(..., examples=[True])
-    colab_reachable: Optional[bool] = Field(default=None, examples=[True])
-    supported_languages: List[str] = Field(
-        ..., examples=[["english", "tamil", "tanglish", "hindi"]]
-    )
+    status: str
+    service: str
+    version: str
+    ai_provider: str
+    ai_mode: str
+    ai_model: Optional[str] = None
+    ai_configured: bool
+    ai_service_reachable: Optional[bool] = None
+    colab_reachable: Optional[bool] = None
+    kb_loaded: bool
+    kb_chunks: int
+    supported_languages: List[str]
 
 
 class ChatRequest(BaseModel):
-    """Schema accepted by the POST /chat endpoint."""
-
-    customer_message: str = Field(
-        ...,
-        min_length=1,
-        max_length=MAX_MESSAGE_LENGTH,
-        description="Customer's message in English, Tamil, Tanglish, or Hindi.",
-        examples=["En order innum delivery aagala. Enna panrathu?"],
-    )
-    language: Optional[str] = Field(
-        default=None,
-        description=(
-            "Optional language hint ('english', 'tamil', 'tanglish', 'hindi', or omit / 'auto' "
-            "for automatic language detection)."
-        ),
-        examples=["tanglish"],
-    )
+    customer_message: str = Field(..., min_length=1, max_length=MAX_MESSAGE_LENGTH)
+    language: Optional[str] = Field(default=None)
 
     @field_validator("customer_message")
     @classmethod
     def check_message_not_blank(cls, value: str) -> str:
-        """Reject messages that contain only spaces, tabs, or newlines."""
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("customer_message cannot be empty or whitespace only.")
@@ -149,54 +138,29 @@ class ChatRequest(BaseModel):
     @field_validator("language")
     @classmethod
     def check_supported_language(cls, value: Optional[str]) -> Optional[str]:
-        """Validate and normalize the optional language field."""
         try:
             return normalize_language(value)
         except InvalidInputError as exc:
-            # Pydantic field validators expect ValueError for clean 422 reporting.
             raise ValueError(str(exc)) from exc
 
 
 class ChatResponse(BaseModel):
-    """Schema returned by the POST /chat endpoint."""
-
-    ai_response: str = Field(
-        ...,
-        description="Generated customer support reply in the detected/selected language.",
-        examples=[
-            "Kandippa unga order track panna help panren. Dayavu seidhu unga Order ID sollunga."
-        ],
-    )
-    detected_language: str = Field(
-        ...,
-        description="Detected or selected language ('english', 'tamil', 'tanglish', or 'hindi').",
-        examples=["tanglish"],
-    )
-    success: bool = Field(
-        ...,
-        description="Indicates whether the request was processed successfully.",
-        examples=[True],
-    )
+    ai_response: str
+    detected_language: str
+    success: bool
 
 
 class ErrorResponse(BaseModel):
-    """Standard error payload returned when validation or server errors occur."""
+    success: bool = False
+    error: str
+    detail: Any = None
 
-    success: bool = Field(default=False, examples=[False])
-    error: str = Field(..., examples=["Validation error"])
-    detail: Any = Field(default=None)
-
-
-# ---------------------------------------------------------------------------
-# Global Exception Handlers
-# ---------------------------------------------------------------------------
 
 @app.exception_handler(RequestValidationError)
 async def request_validation_exception_handler(
     request: Request, exc: RequestValidationError
 ) -> JSONResponse:
-    """Format FastAPI / Pydantic validation errors cleanly as JSON (HTTP 422)."""
-    formatted_errors = [
+    formatted = [
         {
             "type": err.get("type", "validation_error"),
             "loc": list(err.get("loc", ())),
@@ -204,34 +168,19 @@ async def request_validation_exception_handler(
         }
         for err in exc.errors()
     ]
-    logger.warning(
-        "Validation error on %s %s: %s", request.method, request.url.path, formatted_errors
-    )
-    payload = ErrorResponse(
-        success=False,
-        error="Invalid request payload",
-        detail=formatted_errors,
-    )
+    logger.warning("Validation error on %s %s: %s", request.method, request.url.path, formatted)
     return JSONResponse(
         status_code=getattr(status, "HTTP_422_UNPROCESSABLE_CONTENT", 422),
-        content=payload.model_dump(),
+        content=ErrorResponse(success=False, error="Invalid request payload", detail=formatted).model_dump(),
     )
 
 
 @app.exception_handler(InvalidInputError)
-async def invalid_input_exception_handler(
-    request: Request, exc: InvalidInputError
-) -> JSONResponse:
-    """Handle domain-level input validation errors raised by ai_engine (HTTP 400)."""
+async def invalid_input_exception_handler(request: Request, exc: InvalidInputError) -> JSONResponse:
     logger.warning("Invalid input on %s %s: %s", request.method, request.url.path, exc)
-    payload = ErrorResponse(
-        success=False,
-        error="Invalid input",
-        detail=str(exc),
-    )
     return JSONResponse(
         status_code=status.HTTP_400_BAD_REQUEST,
-        content=payload.model_dump(),
+        content=ErrorResponse(success=False, error="Invalid input", detail=str(exc)).model_dump(),
     )
 
 
@@ -239,50 +188,26 @@ async def invalid_input_exception_handler(
 async def ai_configuration_exception_handler(
     request: Request, exc: AIConfigurationError
 ) -> JSONResponse:
-    """Handle missing or invalid AI configuration (HTTP 503)."""
     logger.error("AI configuration error on %s %s: %s", request.method, request.url.path, exc)
-    payload = ErrorResponse(
-        success=False,
-        error="AI configuration error",
-        detail=str(exc),
-    )
     return JSONResponse(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        content=payload.model_dump(),
+        content=ErrorResponse(success=False, error="AI configuration error", detail=str(exc)).model_dump(),
     )
 
 
 @app.exception_handler(AIRateLimitError)
-async def ai_rate_limit_exception_handler(
-    request: Request, exc: AIRateLimitError
-) -> JSONResponse:
-    """Handle upstream rate limits / quota exhaustion cleanly (HTTP 429)."""
-    logger.warning("AI rate limit hit on %s %s", request.method, request.url.path)
-    payload = ErrorResponse(
-        success=False,
-        error="AI rate limit exceeded",
-        detail=str(exc),
-    )
+async def ai_rate_limit_exception_handler(request: Request, exc: AIRateLimitError) -> JSONResponse:
     return JSONResponse(
         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-        content=payload.model_dump(),
+        content=ErrorResponse(success=False, error="AI rate limit exceeded", detail=str(exc)).model_dump(),
     )
 
 
 @app.exception_handler(AITimeoutError)
-async def ai_timeout_exception_handler(
-    request: Request, exc: AITimeoutError
-) -> JSONResponse:
-    """Handle upstream AI timeout errors cleanly (HTTP 504)."""
-    logger.warning("AI request timed out on %s %s", request.method, request.url.path)
-    payload = ErrorResponse(
-        success=False,
-        error="AI request timed out",
-        detail=str(exc),
-    )
+async def ai_timeout_exception_handler(request: Request, exc: AITimeoutError) -> JSONResponse:
     return JSONResponse(
         status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-        content=payload.model_dump(),
+        content=ErrorResponse(success=False, error="AI request timed out", detail=str(exc)).model_dump(),
     )
 
 
@@ -290,62 +215,41 @@ async def ai_timeout_exception_handler(
 async def ai_unavailable_exception_handler(
     request: Request, exc: AIServiceUnavailableError
 ) -> JSONResponse:
-    """Handle upstream network or Gemini service failures cleanly (HTTP 503)."""
     logger.error("AI service unavailable on %s %s: %s", request.method, request.url.path, exc)
-    payload = ErrorResponse(
-        success=False,
-        error="AI service unavailable",
-        detail=str(exc),
-    )
     return JSONResponse(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        content=payload.model_dump(),
+        content=ErrorResponse(success=False, error="AI service unavailable", detail=str(exc)).model_dump(),
     )
 
 
 @app.exception_handler(AIEngineError)
-async def ai_engine_exception_handler(
-    request: Request, exc: AIEngineError
-) -> JSONResponse:
-    """Handle any other unexpected AI engine errors (HTTP 500)."""
+async def ai_engine_exception_handler(request: Request, exc: AIEngineError) -> JSONResponse:
     logger.error("AI engine error on %s %s: %s", request.method, request.url.path, exc)
-    payload = ErrorResponse(
-        success=False,
-        error="AI processing error",
-        detail="Unable to generate a response right now. Please try again shortly.",
-    )
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content=payload.model_dump(),
+        content=ErrorResponse(
+            success=False,
+            error="AI processing error",
+            detail="Unable to generate a response right now. Please try again shortly.",
+        ).model_dump(),
     )
 
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    """Catch-all handler so internal stack traces are never leaked to callers."""
     logger.exception("Unhandled error on %s %s", request.method, request.url.path, exc_info=exc)
-    payload = ErrorResponse(
-        success=False,
-        error="Internal server error",
-        detail="An unexpected server error occurred.",
-    )
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content=payload.model_dump(),
+        content=ErrorResponse(
+            success=False,
+            error="Internal server error",
+            detail="An unexpected server error occurred.",
+        ).model_dump(),
     )
 
 
-# ---------------------------------------------------------------------------
-# API Endpoints
-# ---------------------------------------------------------------------------
-
-@app.get(
-    "/",
-    tags=["General"],
-    summary="API Root Overview",
-)
+@app.get("/", tags=["General"])
 async def root() -> dict[str, str]:
-    """Welcome endpoint directing users to Swagger docs and health checks."""
     return {
         "message": "Welcome to REX_VoiceAgent Backend API",
         "health_check": "/health",
@@ -353,60 +257,37 @@ async def root() -> dict[str, str]:
     }
 
 
-@app.get(
-    "/health",
-    response_model=HealthResponse,
-    status_code=status.HTTP_200_OK,
-    tags=["Health"],
-    summary="Health Check",
-)
+@app.get("/health", response_model=HealthResponse, tags=["Health"])
 async def health_check() -> HealthResponse:
-    """
-    Verify that the FastAPI backend is alive and inspect active AI service status.
-    """
-    try:
-        ai_mode = get_ai_mode()
-    except AIConfigurationError:
-        # Report misconfigured legacy mode cleanly without breaking /health
-        ai_mode = "gemma"
+    if not kb_retriever.loaded:
+        kb_retriever.load_once()
 
-    ai_configured = is_ai_configured()
-    colab_reachable = (
-        await check_gemma_health() if ai_mode == "gemma" and ai_configured else None
-    )
+    try:
+        provider = get_ai_mode()
+    except AIConfigurationError:
+        provider = "unconfigured"
+
+    configured = is_ai_configured()
+    reachable = await check_ai_health() if configured else None
 
     return HealthResponse(
         status="healthy",
         service="REX_VoiceAgent Backend",
         version=app.version,
-        ai_mode=ai_mode,
+        ai_provider=provider,
+        ai_mode=provider,
         ai_model=get_active_model_name(),
-        ai_configured=ai_configured,
-        colab_reachable=colab_reachable,
+        ai_configured=configured,
+        ai_service_reachable=reachable,
+        colab_reachable=reachable,
+        kb_loaded=kb_retriever.loaded and len(kb_retriever.chunks) > 0,
+        kb_chunks=len(kb_retriever.chunks),
         supported_languages=list(SUPPORTED_LANGUAGES),
     )
 
 
-@app.post(
-    "/chat",
-    response_model=ChatResponse,
-    responses={
-        400: {"model": ErrorResponse, "description": "Bad request / invalid input"},
-        422: {"model": ErrorResponse, "description": "Validation error"},
-        429: {"model": ErrorResponse, "description": "AI rate limit exceeded"},
-        503: {"model": ErrorResponse, "description": "AI configuration or upstream error"},
-        504: {"model": ErrorResponse, "description": "AI request timed out"},
-        500: {"model": ErrorResponse, "description": "Internal server error"},
-    },
-    status_code=status.HTTP_200_OK,
-    tags=["Chat"],
-    summary="Multilingual Customer Support Chat",
-)
+@app.post("/chat", response_model=ChatResponse, tags=["Chat"])
 async def chat(request: ChatRequest) -> ChatResponse:
-    """
-    Accept a customer message and optional language hint, detect the language
-    (if not explicitly provided), and return a customer-support AI response.
-    """
     logger.info(
         "Processing /chat request (language_hint=%s, message_length=%d)",
         request.language or "auto",
@@ -425,8 +306,12 @@ async def chat(request: ChatRequest) -> ChatResponse:
     )
 
 
-# Allow starting the server directly via `python backend/main.py` if desired.
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=8001)
+    host = os.getenv("BACKEND_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    try:
+        port = int(os.getenv("BACKEND_PORT", "8001"))
+    except ValueError:
+        port = 8001
+    uvicorn.run(app, host=host, port=port)

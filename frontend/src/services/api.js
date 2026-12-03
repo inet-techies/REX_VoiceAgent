@@ -150,6 +150,9 @@ export async function checkBackendHealth(customBaseUrl) {
       };
     }
 
+    const aiServiceReachable =
+      data.ai_service_reachable ?? data.colab_reachable ?? null;
+
     return {
       reachable: true,
       baseUrl: displayBaseUrl,
@@ -157,10 +160,14 @@ export async function checkBackendHealth(customBaseUrl) {
       status: data.status,
       service: data.service || "REX_VoiceAgent Backend",
       version: data.version || "0.1.0",
-      aiMode: data.ai_mode || "gemma",
+      aiProvider: data.ai_provider || data.ai_mode || "local_qwen",
+      aiMode: data.ai_mode || data.ai_provider || "local_qwen",
       aiModel: data.ai_model || null,
       aiConfigured: data.ai_configured ?? true,
-      colabReachable: data.colab_reachable ?? null,
+      aiServiceReachable,
+      colabReachable: data.colab_reachable ?? aiServiceReachable,
+      kbLoaded: data.kb_loaded ?? null,
+      kbChunks: data.kb_chunks ?? 0,
       supportedLanguages: Array.isArray(data.supported_languages)
         ? data.supported_languages
         : ["english", "tamil", "tanglish", "hindi"],
@@ -201,7 +208,7 @@ export async function sendChatMessage({
     result = await requestBackend("/chat", {
       method: "POST",
       body: bodyPayload,
-      timeoutMs: 100000,
+      timeoutMs: 190000,
       customBaseUrl,
       signal,
     });
@@ -213,7 +220,7 @@ export async function sendChatMessage({
         cancelError.cancelled = true;
         throw cancelError;
       }
-      throw new Error("The AI response timed out after 100 seconds. Please try again.");
+      throw new Error("The AI response timed out after 190 seconds. Please try again.");
     }
     throw new Error(
       `Cannot connect to backend at ${fallbackBaseUrl}. Verify FastAPI is running on port 8001.`

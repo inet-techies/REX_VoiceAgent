@@ -3,7 +3,7 @@
 This document contains the complete, structured website information for **I-NET Secure Labs Pvt. Ltd. (i-NET)**, compiled for training a voice AI agent / conversational assistant.
 
 ---
-password=123456
+
 ## 1. Company Overview
 
 - **Company Name:** I-NET Secure Labs Pvt. Ltd. (also referred to as **i-NET** / **I-NET Digital Ecosystems**)

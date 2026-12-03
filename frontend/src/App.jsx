@@ -146,7 +146,7 @@ export default function App() {
   const pageMeta = PAGE_METADATA[activePage] || PAGE_METADATA.dashboard;
 
   return (
-    <div className="flex min-h-screen bg-[#070B14] text-slate-100">
+    <div className="flex h-screen overflow-hidden bg-[#070B14] text-slate-100">
       <Sidebar
         activePage={activePage}
         onNavigate={setActivePage}
@@ -158,7 +158,7 @@ export default function App() {
         isCallActive={isCallActive}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <TopBar
           pageTitle={pageMeta.title}
           pageSubtitle={pageMeta.subtitle}
@@ -171,7 +171,13 @@ export default function App() {
           isCallActive={isCallActive}
         />
 
-        <main className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+        <main
+          className={
+            activePage === "live"
+              ? "flex-1 min-h-0 overflow-hidden px-3 py-3 sm:px-5 sm:py-4"
+              : "flex-1 min-h-0 overflow-y-auto px-4 py-5 sm:px-6"
+          }
+        >
           {activePage === "dashboard" && (
             <DashboardPage
               onNavigate={setActivePage}
@@ -180,6 +186,7 @@ export default function App() {
               health={health}
               sessionStats={sessionStats}
               liveTranscripts={liveTranscripts}
+              voiceSettings={voiceSettings}
               isCallActive={isCallActive}
               onTestPromptInLiveChat={handleTestPromptInLiveChat}
             />

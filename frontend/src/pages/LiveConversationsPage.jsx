@@ -23,9 +23,12 @@ import { SAMPLE_VOICE_PROMPTS } from "../data/samplePrompts";
 import { sendChatMessage } from "../services/api";
 import { LanguageBadge } from "../components/common/Badge";
 import {
+  VOICE_PROFILES,
+  configureUtteranceVoice,
   copyToClipboard,
   detectTranscriptLanguage,
   evaluateBargeIn,
+  formatAdapterLabel,
   formatCallDuration,
   formatTimestamp,
   getSpeechRecognitionConstructor,
@@ -35,11 +38,11 @@ import {
 } from "../utils/helpers";
 
 const LANGUAGE_OPTIONS = [
-  { id: "auto", label: "Auto (Mic: en-IN)" },
-  { id: "english", label: "Mic: English (en-IN)" },
-  { id: "tamil", label: "Mic: Tamil (ta-IN)" },
-  { id: "tanglish", label: "Mic: Tanglish (en-IN)" },
-  { id: "hindi", label: "Mic: Hindi (hi-IN)" },
+  { id: "auto", label: "Auto Language" },
+  { id: "english", label: "English" },
+  { id: "tamil", label: "Tamil (தமிழ்)" },
+  { id: "tanglish", label: "Tanglish" },
+  { id: "hindi", label: "Hindi (हिंदी)" },
 ];
 
 const CALL_STATE_BADGES = {
@@ -105,7 +108,6 @@ export default function LiveConversationsPage({
   const [callSeconds, setCallSeconds] = useState(0);
   const [interimTranscript, setInterimTranscript] = useState("");
   const [voiceBanner, setVoiceBanner] = useState(null);
-  const [interruptionCount, setInterruptionCount] = useState(0);
 
   const [isSending, setIsSending] = useState(false);
   const [errorMessage, setErrorMessage] = useState(null);
@@ -248,9 +250,7 @@ export default function LiveConversationsPage({
         abortPendingRequest();
       }
 
-      if (countInterruption) {
-        setInterruptionCount((prev) => prev + 1);
-      }
+      void countInterruption;
 
       if (interruptedResetTimerRef.current) {
         window.clearTimeout(interruptedResetTimerRef.current);
@@ -500,36 +500,13 @@ export default function LiveConversationsPage({
         startRecognitionCycle();
       }
 
-      const langTag =
-        detectedLanguage === "tamil"
-          ? "ta-IN"
-          : detectedLanguage === "hindi"
-          ? "hi-IN"
-          : "en-IN";
-      const prefix =
-        detectedLanguage === "tamil"
-          ? "ta"
-          : detectedLanguage === "hindi"
-          ? "hi"
-          : "en";
-
       const utterance = new window.SpeechSynthesisUtterance(text);
-      utterance.rate = settings.speechRate || 1.0;
-      utterance.lang = langTag;
-
       const voices = window.speechSynthesis.getVoices() || [];
-      const preferredURI =
-        detectedLanguage === "tamil"
-          ? settings.tamilVoiceURI
-          : detectedLanguage === "hindi"
-          ? settings.hindiVoiceURI
-          : settings.englishVoiceURI;
-      const chosenVoice =
-        (preferredURI && voices.find((v) => v.voiceURI === preferredURI)) ||
-        voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
-      if (chosenVoice) {
-        utterance.voice = chosenVoice;
-      }
+      configureUtteranceVoice(utterance, {
+        detectedLanguage,
+        voiceSettings: settings,
+        availableVoices: voices,
+      });
 
       const mySpeechToken = ++speechTokenRef.current;
       currentSpokenTextRef.current = text;
@@ -726,7 +703,6 @@ export default function LiveConversationsPage({
 
     callSecondsRef.current = 0;
     setCallSeconds(0);
-    setInterruptionCount(0);
     setIsMuted(false);
     isMutedRef.current = false;
     callActiveRef.current = true;
@@ -780,204 +756,195 @@ export default function LiveConversationsPage({
     }
   }
 
-  const lastAiTurn = [...messages]
-    .reverse()
-    .find((m) => m.sender === "ai" && m.id !== "welcome-ai");
   const badgeMeta = CALL_STATE_BADGES[callState] || CALL_STATE_BADGES.idle;
   const backendNeedsSetup = health?.reachable && health?.aiConfigured === false;
+  const aiServiceOffline = Boolean(
+    health?.reachable &&
+      (health?.aiServiceReachable ?? health?.colabReachable) === false
+  );
   const backendOffline = health && health.reachable === false;
+  const activeVoiceProfile = voiceSettings?.voiceProfile || "female";
 
   return (
-    <div className="grid h-[calc(100vh-7.25rem)] min-h-[560px] grid-cols-1 gap-5 lg:grid-cols-12">
-      {/* Main Voice Console + Conversation Stream */}
-      <div className="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-slate-800/80 bg-[#0C1322] shadow-sm lg:col-span-8 xl:col-span-9">
-        {/* Call Control Stage Header */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/75 bg-[#090E1A] px-4 py-3.5 sm:px-5">
-          <div className="flex items-center gap-3">
-            <div
-              className={`flex h-10 w-10 items-center justify-center rounded-xl border transition-colors ${
-                callState === "speaking"
-                  ? "border-violet-400/40 bg-violet-500/15 text-violet-300"
-                  : callState === "interrupted"
-                  ? "border-orange-400/40 bg-orange-500/15 text-orange-300"
-                  : isCallActive && !isMuted
-                  ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-300"
-                  : "border-cyan-500/25 bg-cyan-500/10 text-cyan-300"
-              }`}
-            >
-              <PhoneCall className="h-5 w-5" />
-            </div>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-sm font-semibold text-slate-50">
-                  REX AI Voice Agent
-                </h2>
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badgeMeta.style}`}
-                >
-                  <span className={`h-1.5 w-1.5 rounded-full ${badgeMeta.dot}`} />
-                  {badgeMeta.label}
-                </span>
-                {isCallActive && (
-                  <span className="rounded-lg border border-slate-700/80 bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-slate-200 tabular-nums">
-                    {formatCallDuration(callSeconds)}
-                  </span>
-                )}
-              </div>
-              <p className="text-[11px] text-slate-400">
-                I-NET Secure Labs · English, Tamil, Tanglish & Hindi
-              </p>
-            </div>
+    <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-2xl border border-slate-800/80 bg-[#0C1322] shadow-sm">
+      {/* Pinned Voice Controls & Status Header */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-slate-800/75 bg-[#090E1A] px-4 py-3 sm:px-5">
+        <div className="flex items-center gap-2.5">
+          <div
+            className={`flex h-9 w-9 items-center justify-center rounded-xl border transition-colors ${
+              callState === "speaking"
+                ? "border-violet-400/40 bg-violet-500/15 text-violet-300"
+                : callState === "interrupted"
+                ? "border-orange-400/40 bg-orange-500/15 text-orange-300"
+                : isCallActive && !isMuted
+                ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-300"
+                : "border-cyan-500/25 bg-cyan-500/10 text-cyan-300"
+            }`}
+          >
+            <PhoneCall className="h-4 w-4" />
           </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Mic recognition locale selector */}
-            <div className="flex items-center gap-1.5 rounded-xl border border-slate-800 bg-[#060A13] px-2.5 py-1.5 text-xs">
-              <Globe className="h-3.5 w-3.5 text-cyan-400" />
-              <select
-                value={selectedLanguage}
-                onChange={(e) => {
-                  const nextLang = e.target.value;
-                  selectedLangRef.current = nextLang;
-                  onLanguageChange(nextLang);
-                  if (callActiveRef.current && !isMutedRef.current) {
-                    stopRecognition();
-                    scheduleRecognitionRestart(120);
-                  }
-                }}
-                aria-label="Select speech recognition microphone language"
-                className="bg-transparent text-xs font-medium text-slate-200 focus:outline-none"
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold text-slate-50">
+                REX Voice Agent
+              </h2>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badgeMeta.style}`}
               >
-                {LANGUAGE_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id} className="bg-[#090E1A] text-slate-100">
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Voice Call Primary Controls */}
-            {!isCallActive ? (
-              <button
-                type="button"
-                onClick={handleStartCall}
-                disabled={backendOffline}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 px-4 py-1.5 text-xs font-semibold text-white shadow-xs transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:from-slate-800 disabled:to-slate-800 disabled:text-slate-500"
-              >
-                <PhoneCall className="h-3.5 w-3.5" />
-                Start Call
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={handleToggleMute}
-                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
-                    isMuted
-                      ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
-                      : "border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-800"
-                  }`}
-                >
-                  {isMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
-                  {isMuted ? "Unmute" : "Mute"}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleEndCall}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-rose-500"
-                >
-                  <PhoneOff className="h-3.5 w-3.5" />
-                  End Call
-                </button>
-              </>
-            )}
-
-            {/* Auto-speak quick toggle */}
-            <button
-              type="button"
-              onClick={() => {
-                const next = !voiceSettings.autoSpeakReplies;
-                if (!next) stopSpeechOutput();
-                onUpdateVoiceSettings({ autoSpeakReplies: next });
-              }}
-              title={voiceSettings.autoSpeakReplies ? "Mute AI voice output" : "Enable AI voice output"}
-              className="rounded-xl border border-slate-800 bg-[#060A13] p-1.5 text-slate-300 hover:border-slate-700 hover:text-slate-100"
-            >
-              {voiceSettings.autoSpeakReplies ? (
-                <Volume2 className="h-4 w-4 text-cyan-400" />
-              ) : (
-                <VolumeX className="h-4 w-4 text-slate-500" />
+                <span className={`h-1.5 w-1.5 rounded-full ${badgeMeta.dot}`} />
+                {badgeMeta.label}
+              </span>
+              {isCallActive && (
+                <span className="rounded-lg border border-slate-700/80 bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-slate-200 tabular-nums">
+                  {formatCallDuration(callSeconds)}
+                </span>
               )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setErrorMessage(null);
-                setVoiceBanner(null);
-                abortPendingRequest();
-                stopSpeechOutput();
-                if (callActiveRef.current) {
-                  setCallState(isMutedRef.current ? "muted" : "listening");
-                } else {
-                  setCallState("idle");
-                }
-                onClearChat();
-              }}
-              title="Clear conversation"
-              className="inline-flex items-center gap-1 rounded-xl border border-slate-800 bg-[#060A13] px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:border-slate-700 hover:text-slate-100"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Clear</span>
-            </button>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              English, Tamil, Tanglish & Hindi
+            </p>
           </div>
         </div>
 
-        {/* Service connectivity / config warning */}
-        {(backendOffline || backendNeedsSetup) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-              <span>
-                {backendOffline
-                  ? "Voice service is currently offline. Check your connection in Preferences before starting a call."
-                  : "AI service setup is incomplete. Open Preferences to review connection status."}
-              </span>
-            </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Voice Persona Selector: Female, Male, Baby */}
+          <div
+            role="group"
+            aria-label="Select REX voice persona"
+            className="inline-flex items-center rounded-xl border border-slate-800 bg-[#060A13] p-0.5 text-[11px]"
+          >
+            {VOICE_PROFILES.map((profile) => {
+              const selected = activeVoiceProfile === profile.id;
+              return (
+                <button
+                  key={profile.id}
+                  type="button"
+                  onClick={() => onUpdateVoiceSettings({ voiceProfile: profile.id })}
+                  className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
+                    selected
+                      ? "bg-cyan-500/20 text-cyan-200"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {profile.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Language selector */}
+          <div className="flex items-center gap-1.5 rounded-xl border border-slate-800 bg-[#060A13] px-2.5 py-1.5 text-xs">
+            <Globe className="h-3.5 w-3.5 text-cyan-400" />
+            <select
+              value={selectedLanguage}
+              onChange={(e) => {
+                const nextLang = e.target.value;
+                selectedLangRef.current = nextLang;
+                onLanguageChange(nextLang);
+                if (callActiveRef.current && !isMutedRef.current) {
+                  stopRecognition();
+                  scheduleRecognitionRestart(120);
+                }
+              }}
+              aria-label="Select speech recognition language"
+              className="bg-transparent text-xs font-medium text-slate-200 focus:outline-none"
+            >
+              {LANGUAGE_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id} className="bg-[#090E1A] text-slate-100">
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Auto-speak quick toggle */}
+          <button
+            type="button"
+            onClick={() => {
+              const next = !voiceSettings.autoSpeakReplies;
+              if (!next) stopSpeechOutput();
+              onUpdateVoiceSettings({ autoSpeakReplies: next });
+            }}
+            title={voiceSettings.autoSpeakReplies ? "Mute AI voice output" : "Enable AI voice output"}
+            className="rounded-xl border border-slate-800 bg-[#060A13] p-1.5 text-slate-300 hover:border-slate-700 hover:text-slate-100"
+          >
+            {voiceSettings.autoSpeakReplies ? (
+              <Volume2 className="h-4 w-4 text-cyan-400" />
+            ) : (
+              <VolumeX className="h-4 w-4 text-slate-500" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setErrorMessage(null);
+              setVoiceBanner(null);
+              abortPendingRequest();
+              stopSpeechOutput();
+              if (callActiveRef.current) {
+                setCallState(isMutedRef.current ? "muted" : "listening");
+              } else {
+                setCallState("idle");
+              }
+              onClearChat();
+            }}
+            title="Clear conversation"
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-800 bg-[#060A13] px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:border-slate-700 hover:text-slate-100"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Clear</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Service connectivity / config warning */}
+      {(backendOffline || backendNeedsSetup || aiServiceOffline) && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/20 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+            <span>
+              {backendOffline
+                ? "Backend server is offline. Start services and refresh to connect."
+                : aiServiceOffline
+                  ? `${formatAdapterLabel(health?.aiProvider || health?.aiMode)} is offline. Check root .env or start the active AI service.`
+                  : "AI service setup is incomplete. Open Preferences to review status."}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate("settings")}
+            className="font-semibold text-amber-300 underline underline-offset-2 hover:text-amber-100"
+          >
+            Open Preferences
+          </button>
+        </div>
+      )}
+
+      {/* Microphone status banner */}
+      {(voiceBanner || !sttSupported) && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-cyan-500/20 bg-cyan-500/10 px-4 py-2 text-xs text-cyan-100">
+          <span>
+            {voiceBanner ||
+              "Live microphone calling requires Chrome or Edge. You can still type below."}
+          </span>
+          {voiceBanner && (
             <button
               type="button"
-              onClick={() => onNavigate("settings")}
-              className="font-semibold text-amber-300 underline underline-offset-2 hover:text-amber-100"
+              onClick={() => setVoiceBanner(null)}
+              className="text-[11px] font-medium text-cyan-300 hover:underline"
             >
-              Open Preferences
+              Dismiss
             </button>
-          </div>
-        )}
+          )}
+        </div>
+      )}
 
-        {/* Microphone status banner */}
-        {(voiceBanner || !sttSupported) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-500/20 bg-cyan-500/10 px-4 py-2 text-xs text-cyan-100">
-            <span>
-              {voiceBanner ||
-                "Live microphone capture requires Google Chrome or Microsoft Edge. You can still type questions below."}
-            </span>
-            {voiceBanner && (
-              <button
-                type="button"
-                onClick={() => setVoiceBanner(null)}
-                className="text-[11px] font-medium text-cyan-300 hover:underline"
-              >
-                Dismiss
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* I-NET quick questions bar */}
-        <div className="flex items-center gap-2 overflow-x-auto border-b border-slate-800/70 bg-[#0A111F] px-4 py-2.5 sm:px-5">
+      {/* Quick starter questions (hidden once chat or call starts to keep UI clean) */}
+      {messages.length <= 1 && !isCallActive && (
+        <div className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-slate-800/70 bg-[#0A111F] px-4 py-2 sm:px-5">
           <span className="shrink-0 text-[11px] font-medium text-slate-500">
-            Ask REX:
+            Try asking:
           </span>
           {SAMPLE_VOICE_PROMPTS.map((item) => (
             <button
@@ -991,8 +958,9 @@ export default function LiveConversationsPage({
             </button>
           ))}
         </div>
+      )}
 
-        {/* Scrollable Transcript Feed */}
+      {/* Scrollable Transcript Feed */}
         <div className="flex-1 space-y-4 overflow-y-auto px-4 py-5 sm:px-6">
           {messages.map((msg) => {
             const isUser = msg.sender === "user";
@@ -1036,11 +1004,6 @@ export default function LiveConversationsPage({
                       {!isUser && msg.interrupted && (
                         <span className="rounded-full border border-orange-500/35 bg-orange-500/15 px-2 py-0.5 text-[10px] font-medium text-orange-300">
                           Interrupted
-                        </span>
-                      )}
-                      {!isUser && msg.latencyMs != null && (
-                        <span className="text-[10px] text-slate-500 tabular-nums">
-                          {msg.latencyMs}ms
                         </span>
                       )}
                     </div>
@@ -1166,17 +1129,57 @@ export default function LiveConversationsPage({
           <div ref={messagesEndRef} />
         </div>
 
-        {/* Text Chat Composer */}
-        <div className="border-t border-slate-800/75 bg-[#090E1A] p-3.5 sm:p-4">
-          <div className="flex items-end gap-2.5 rounded-xl border border-slate-800 bg-[#060A13] p-2 focus-within:border-cyan-500/60">
+      {/* Sticky Bottom Call Bar & Text Chat Composer */}
+      <div className="sticky bottom-0 z-20 shrink-0 border-t border-slate-800/75 bg-[#090E1A] p-3 sm:px-5 sm:py-3.5">
+        <div className="flex flex-wrap items-end gap-2.5">
+          {/* Sticky Start / Mute / End Call Controls */}
+          <div className="flex shrink-0 items-center gap-2">
+            {!isCallActive ? (
+              <button
+                type="button"
+                onClick={handleStartCall}
+                disabled={backendOffline}
+                className="inline-flex h-11 items-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 px-4 text-xs font-semibold text-white shadow-sm transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:from-slate-800 disabled:to-slate-800 disabled:text-slate-500"
+              >
+                <PhoneCall className="h-4 w-4" />
+                <span>Start Call</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={handleToggleMute}
+                  className={`inline-flex h-11 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors ${
+                    isMuted
+                      ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                      : "border-slate-700 bg-slate-800/90 text-slate-200 hover:bg-slate-800"
+                  }`}
+                >
+                  {isMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                  <span>{isMuted ? "Unmute" : "Mute"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleEndCall}
+                  className="inline-flex h-11 items-center gap-2 rounded-xl bg-rose-600 px-4 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-rose-500"
+                >
+                  <PhoneOff className="h-4 w-4" />
+                  <span>End Call</span>
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className="flex min-w-[220px] flex-1 items-end gap-2 rounded-xl border border-slate-800 bg-[#060A13] p-1.5 focus-within:border-cyan-500/60">
             <textarea
               ref={textareaRef}
               rows={1}
               value={draftInput}
               onChange={(e) => onDraftChange(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Ask REX in English, Tamil (தமிழ்), Tanglish, or Hindi (हिंदी)... (Enter to send)"
-              className="max-h-32 min-h-[36px] flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
+              placeholder="Speak by starting a call, or type here in English, Tamil, Tanglish, or Hindi..."
+              className="max-h-28 min-h-[34px] flex-1 resize-none bg-transparent px-2.5 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
 
             <button
@@ -1193,138 +1196,6 @@ export default function LiveConversationsPage({
               <span className="hidden sm:inline">Send</span>
             </button>
           </div>
-          <p className="mt-1.5 flex items-center justify-between px-1 text-[11px] text-slate-500">
-            <span>Enter to send · Speak anytime to interrupt REX</span>
-            <span className="tabular-nums">{draftInput.length} / 2000</span>
-          </p>
-        </div>
-      </div>
-
-      {/* Right Voice Visualizer & Session Inspector */}
-      <div className="hidden flex-col gap-4 lg:col-span-4 lg:flex xl:col-span-3">
-        {/* Live Voice Orb & Telemetry */}
-        <div className="rounded-2xl border border-slate-800/80 bg-[#0C1322] p-4 shadow-sm">
-          <div className="flex flex-col items-center rounded-xl border border-slate-800/80 bg-[#070B15] px-4 py-5 text-center">
-            <div
-              className={`relative flex h-16 w-16 items-center justify-center rounded-full border transition-all ${
-                callState === "speaking"
-                  ? "border-violet-400/50 bg-violet-500/15 shadow-[0_0_24px_rgba(139,92,246,0.28)]"
-                  : callState === "interrupted"
-                  ? "border-orange-400/50 bg-orange-500/15 shadow-[0_0_24px_rgba(249,115,22,0.28)]"
-                  : callState === "thinking"
-                  ? "border-cyan-400/50 bg-cyan-500/15 shadow-[0_0_24px_rgba(34,211,238,0.24)]"
-                  : isCallActive && !isMuted
-                  ? "border-emerald-400/50 bg-emerald-500/15 shadow-[0_0_24px_rgba(16,185,129,0.25)]"
-                  : "border-slate-700/80 bg-slate-900/80"
-              }`}
-            >
-              <div className="flex h-6 items-center gap-1">
-                {[0, 120, 240, 120, 0].map((delay, idx) => {
-                  const activeWave =
-                    callState === "speaking" ||
-                    callState === "interrupted" ||
-                    callState === "thinking" ||
-                    (isCallActive && !isMuted);
-                  const barColor =
-                    callState === "speaking"
-                      ? "bg-violet-400"
-                      : callState === "interrupted"
-                      ? "bg-orange-400"
-                      : callState === "thinking"
-                      ? "bg-cyan-400"
-                      : isCallActive && !isMuted
-                      ? "bg-emerald-400"
-                      : "bg-slate-600";
-                  return (
-                    <span
-                      key={idx}
-                      style={activeWave ? { animationDelay: `${delay}ms` } : undefined}
-                      className={`w-1 rounded-full ${barColor} ${
-                        activeWave ? "h-5 rex-bar" : "h-2 opacity-60"
-                      }`}
-                    />
-                  );
-                })}
-              </div>
-            </div>
-            <p className="mt-3 text-xs font-semibold text-slate-100">{badgeMeta.label}</p>
-            <p className="mt-0.5 text-[11px] text-slate-400">
-              {callState === "speaking"
-                ? "Speak anytime to interrupt"
-                : callState === "interrupted"
-                ? "Listening to your follow-up"
-                : isCallActive && !isMuted
-                ? "Microphone active with echo guard"
-                : isCallActive
-                ? "Microphone muted"
-                : "Click Start Call or type below"}
-            </p>
-          </div>
-
-          <div className="mt-4 space-y-2.5 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">Voice Monitor</span>
-              <span
-                className={`font-medium ${
-                  isCallActive && !isMuted
-                    ? "text-emerald-300"
-                    : isCallActive
-                    ? "text-amber-300"
-                    : "text-slate-500"
-                }`}
-              >
-                {isCallActive
-                  ? isMuted
-                    ? "Paused (Muted)"
-                    : "Active · Barge-in"
-                  : "Standby"}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">Interruptions</span>
-              <span className="font-medium text-slate-100 tabular-nums">
-                {interruptionCount}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">Call Duration</span>
-              <span className="font-mono text-slate-200 tabular-nums">
-                {formatCallDuration(callSeconds)}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">Response Language</span>
-              {lastAiTurn?.detectedLanguage ? (
-                <LanguageBadge language={lastAiTurn.detectedLanguage} />
-              ) : (
-                <span className="text-slate-500">—</span>
-              )}
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">Turn Latency</span>
-              <span className="text-slate-200 tabular-nums">
-                {lastAiTurn?.latencyMs != null
-                  ? `${(lastAiTurn.latencyMs / 1000).toFixed(1)}s`
-                  : "—"}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* I-NET Secure Labs Supported Topics */}
-        <div className="rounded-2xl border border-slate-800/80 bg-[#0C1322] p-4 shadow-sm">
-          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            I-NET Assistant Topics
-          </h3>
-          <ul className="mt-2.5 space-y-2 text-[11px] leading-relaxed text-slate-300">
-            <li>• Company overview, leadership & ISO certifications</li>
-            <li>• AI surveillance, biometrics & smart city solutions</li>
-            <li>• Corpzee citizen portal & e-governance platforms</li>
-            <li>• Career openings & Chennai / regional offices</li>
-          </ul>
-          <p className="mt-3 border-t border-slate-800/80 pt-2.5 text-[11px] text-slate-400">
-            Replies match the language you speak across English, Tamil, Tanglish, and Hindi.
-          </p>
         </div>
       </div>
     </div>

@@ -1,425 +1,464 @@
-"""
-Unit and integration tests for moving I-NET Secure Labs knowledge base
-loading and TF-IDF + keyword retrieval to the Google Colab Gemma API server,
-plus Windows FastAPI (/health, /chat) end-to-end compatibility.
-"""
+"""Unit & integration tests for the REX_VoiceAgent 3-service monorepo."""
 
 from __future__ import annotations
 
-import builtins
-import importlib
+import importlib.util
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-import sys
-import tempfile
-import threading
-import types
-import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+import sys
+import threading
+import unittest
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-ROOT_DIR = Path(__file__).resolve().parent.parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-from backend import ai_engine
-from backend.main import app
-
-
-class _FakeTensor:
-    """Minimal tensor stand-in supporting `.shape` and `.to(device)` without PyTorch."""
-
-    def __init__(self, rows: list[list[int]]) -> None:
-        self._rows = rows
-        self.shape = (len(rows), len(rows[0]) if rows else 0)
-
-    def to(self, device: str) -> "_FakeTensor":
-        return self
+from backend import main as backend_main
+from backend.ai_engine import (
+    AIConfigurationError,
+    analyze_language,
+    detect_language,
+    detect_response_language,
+    get_ai_mode,
+)
+from backend.knowledge_base import InMemoryKnowledgeRetriever, kb_retriever
 
 
-class _FakeWeight:
-    device = "cpu"
+def _load_ai_service_module():
+    ai_main_path = REPO_ROOT / "ai-service" / "main.py"
+    spec = importlib.util.spec_from_file_location("rex_ai_service_main", ai_main_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
-class _FakeEmbeddingLayer:
-    weight = _FakeWeight()
-
-
-class _FakeGemmaProcessor:
-    """Captures formatted prompts sent to Gemma on Colab."""
-
+class _MockUpstreamState:
     def __init__(self) -> None:
-        self.captured_prompts: list[str] = []
-
-    def apply_chat_template(
-        self,
-        messages,
-        add_generation_prompt=True,
-        tokenize=True,
-        return_dict=True,
-        return_tensors="pt",
-    ):
-        prompt_text = messages[0]["content"][0]["text"]
-        self.captured_prompts.append(prompt_text)
-        # 5 dummy input token ids
-        return {"input_ids": _FakeTensor([[1, 2, 3, 4, 5]])}
-
-    def decode(self, token_slice, skip_special_tokens=True) -> str:
-        last_prompt = self.captured_prompts[-1]
-        customer_msg = last_prompt.split("Customer message:")[-1].strip().lower()
-
-        if "Customer language: tamil" in last_prompt:
-            return "I-NET Secure Labs நிறுவனத்தின் CEO கஜபதி சக்கரவர்த்தி (Gajapathy Chakaravarthy) ஆவார்."
-        if "Customer language: tanglish" in last_prompt:
-            return "I-NET head office 914, Poonamallee High Rd, Arumbakkam, Chennai-la iruku. Phone: 044 6644 0666."
-        if "Customer language: hindi" in last_prompt:
-            return "I-NET Secure Labs की स्थापना 2008 में चेन्नई में हुई थी।"
-        if "salary" in customer_msg:
-            return (
-                "I do not have salary details in our knowledge base. "
-                "Please contact info@inetcsc.com or 044 6644 0666."
-            )
-        return "Gajapathy Chakaravarthy is the Founder & CEO of I-NET Secure Labs Pvt. Ltd. (founded in 2008)."
+        self.requests: list[tuple[str, dict[str, str], dict]] = []
+        self.reply_text = "I-NET Secure Labs office is in Arumbakkam, Chennai."
 
 
-class _FakeGemmaModel:
-    def get_input_embeddings(self):
-        return _FakeEmbeddingLayer()
+def _start_stub_server():
+    state = _MockUpstreamState()
 
-    def generate(self, **kwargs):
-        # 5 prompt tokens + 6 generated token ids
-        return [[1, 2, 3, 4, 5, 101, 102, 103, 104, 105, 106]]
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
 
+        def _send_json(self, code: int, payload: dict) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
 
-def _load_colab_server_module(kb_path: Path, token: str = "TEST_COLAB_SECRET_TOKEN"):
-    """
-    Import `colab_server.py` locally with lightweight stubs for Colab-only
-    modules (`google.colab.userdata`, `torch`, `gemma_processor`, `gemma_model`).
-    """
-    fake_google = types.ModuleType("google")
-    fake_colab = types.ModuleType("google.colab")
-    fake_userdata = types.SimpleNamespace(
-        get=lambda name: token if name == "REX_API_TOKEN" else None
-    )
-    fake_colab.userdata = fake_userdata
-    fake_google.colab = fake_colab
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/health":
+                self._send_json(200, {"status": "online", "model_loaded": True})
+            elif self.path in {"/v1/models", "/api/tags"}:
+                self._send_json(200, {"data": [{"id": "stub-model"}], "models": []})
+            else:
+                self._send_json(404, {"detail": "not found"})
 
-    class _NoOpInferenceMode:
-        def __enter__(self):
-            return self
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length).decode("utf-8") if length else "{}"
+            body = json.loads(raw_body)
+            headers = {k.lower(): v for k, v in self.headers.items()}
+            state.requests.append((self.path, headers, body))
 
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-    fake_torch = types.ModuleType("torch")
-    fake_torch.Tensor = _FakeTensor
-    fake_torch.inference_mode = _NoOpInferenceMode
-
-    sys.modules["google"] = fake_google
-    sys.modules["google.colab"] = fake_colab
-    sys.modules["torch"] = fake_torch
-    if "colab_server" in sys.modules:
-        del sys.modules["colab_server"]
-
-    with patch.dict(os.environ, {"REX_KB_PATH": str(kb_path)}):
-        mod = importlib.import_module("colab_server")
-
-    mod.gemma_processor = _FakeGemmaProcessor()
-    mod.gemma_model = _FakeGemmaModel()
-    return mod
-
-
-class TestColabKBRetrievalAndIntegration(unittest.TestCase):
-    KB_FILE = ROOT_DIR / "backend" / "knowledge_base" / "inet_knowledge.md"
-
-    def test_colab_loads_kb_once_at_startup_and_never_reads_disk_on_chat(self) -> None:
-        colab_mod = _load_colab_server_module(self.KB_FILE)
-        self.assertTrue(colab_mod.kb_retriever.loaded)
-        self.assertGreater(len(colab_mod.kb_retriever.chunks), 10)
-        self.assertIn("inet_knowledge.md", colab_mod.kb_retriever.loaded_files)
-
-        colab_client = TestClient(colab_mod.app)
-        headers = {"Authorization": "Bearer TEST_COLAB_SECRET_TOKEN"}
-
-        # Fail immediately if any disk-read API is invoked during retrieval or /chat
-        def _forbid_disk(*args, **kwargs):
-            raise AssertionError("Disk I/O must not happen during /chat requests!")
-
-        with patch.object(Path, "read_text", side_effect=_forbid_disk), patch.object(
-            builtins, "open", side_effect=_forbid_disk
-        ):
-            r1 = colab_client.post(
-                "/chat",
-                json={"message": "Who is the CEO of I-NET?", "max_new_tokens": 150},
-                headers=headers,
-            )
-            r2 = colab_client.post(
-                "/chat",
-                json={"message": "I-NET office address enga iruku?", "max_new_tokens": 150},
-                headers=headers,
-            )
-        self.assertEqual(r1.status_code, 200)
-        self.assertEqual(r2.status_code, 200)
-
-        # Missing KB path must fail safely without crashing server initialization
-        with tempfile.TemporaryDirectory() as tmpdir:
-            missing_mod = _load_colab_server_module(Path(tmpdir) / "missing_kb.md")
-            self.assertTrue(missing_mod.kb_retriever.loaded)
-            self.assertEqual(len(missing_mod.kb_retriever.chunks), 0)
-            ctx, meta = missing_mod.kb_retriever.retrieve("Who is CEO?")
-            self.assertIn("info@inetcsc.com", ctx)
-            self.assertTrue(meta["used_fallback"])
-
-    def test_in_ram_tfidf_keyword_retrieval_bounds_and_multilingual(self) -> None:
-        colab_mod = _load_colab_server_module(self.KB_FILE)
-        full_doc_len = len(self.KB_FILE.read_text(encoding="utf-8"))
-
-        queries = [
-            ("Who is the CEO of I-NET Secure Labs and when was it founded?", ("2008", "Gajapathy Chakaravarthy")),
-            ("I-NET நிறுவனத்தின் CEO யார்? எப்போது தொடங்கப்பட்டது?", ("2008", "Gajapathy Chakaravarthy")),
-            ("I-NET office address enga iruku? Phone number sollunga", ("914, Poonamallee High Rd", "044 6644 0666")),
-            ("I-NET कंपनी कब शुरू हुई और क्या सेवाएं देती है?", ("2008", "Corpzee")),
-            ("What is the salary for Senior Full Stack Engineer?", ("Senior Full Stack Engineer", "info@inetcsc.com")),
-        ]
-
-        for query, expected_snippets in queries:
-            ctx, meta = colab_mod.kb_retriever.retrieve(query)
-            self.assertLessEqual(len(ctx), colab_mod.MAX_RETRIEVED_CHARS)
-            self.assertLess(len(ctx), full_doc_len * 0.25)
-            self.assertLessEqual(meta["chunk_count"], colab_mod.TOP_K_CHUNKS)
-            self.assertNotIn("password=123456", ctx)
-            for snippet in expected_snippets:
-                self.assertIn(snippet, ctx, msg=f"Missing {snippet!r} for query {query!r}")
-
-        # Generic non-company query stays concise (fallback only, not multiple unrelated chunks)
-        ctx_order, meta_order = colab_mod.kb_retriever.retrieve("Where is my order? It has not been delivered.")
-        self.assertTrue(meta_order["used_fallback"])
-        self.assertIn("info@inetcsc.com", ctx_order)
-        self.assertLess(len(ctx_order), 1100)
-
-        # Casual greetings bypass full KB overview and avoid missing-info disclaimers
-        for greet in ("hi hello", "vanakkam", "வணக்கம்", "नमस्ते"):
-            prompt_greet, _, meta_greet = colab_mod._build_grounded_prompt(greet)
-            self.assertEqual(meta_greet["chunk_count"], 0)
-            self.assertTrue(meta_greet["used_fallback"])
-            self.assertIn("Casual greeting", prompt_greet)
-
-    def test_colab_endpoints_auth_and_separate_timing_logs(self) -> None:
-        secret = "SUPER_SECRET_TEST_TOKEN_987"
-        colab_mod = _load_colab_server_module(self.KB_FILE, token=secret)
-        colab_client = TestClient(colab_mod.app)
-
-        # /health preserved cleanly
-        health = colab_client.get("/health")
-        self.assertEqual(health.status_code, 200)
-        self.assertEqual(
-            health.json(),
-            {"status": "online", "model": "Gemma 3 4B", "device": "cuda"},
-        )
-
-        # Authentication enforced on /chat
-        no_auth = colab_client.post("/chat", json={"message": "Hello"})
-        self.assertIn(no_auth.status_code, {401, 403})
-        bad_auth = colab_client.post(
-            "/chat",
-            json={"message": "Hello"},
-            headers={"Authorization": "Bearer WRONG_TOKEN"},
-        )
-        self.assertEqual(bad_auth.status_code, 401)
-
-        # Blank message rejected
-        blank = colab_client.post(
-            "/chat",
-            json={"message": "   "},
-            headers={"Authorization": f"Bearer {secret}"},
-        )
-        self.assertEqual(blank.status_code, 400)
-
-        # Valid request logs retrieval & generation separately without leaking secret
-        with self.assertLogs("rex_colab_api", level="INFO") as captured:
-            res = colab_client.post(
-                "/chat",
-                json={"message": "Tell me about I-NET Corpzee portal", "max_new_tokens": 150},
-                headers={"Authorization": f"Bearer {secret}"},
-            )
-        self.assertEqual(res.status_code, 200)
-        body = res.json()
-        self.assertEqual(set(body.keys()), {"response", "response_time"})
-        self.assertIsInstance(body["response_time"], float)
-
-        joined_logs = "\n".join(captured.output)
-        self.assertIn("KB retrieval", joined_logs)
-        self.assertIn("retrieval_time=", joined_logs)
-        self.assertIn("Gemma generation", joined_logs)
-        self.assertIn("generation_time=", joined_logs)
-        self.assertNotIn(secret, joined_logs)
-        self.assertNotIn(secret, res.text)
-
-    def test_windows_backend_delegates_kb_to_colab_across_all_languages(self) -> None:
-        colab_mod = _load_colab_server_module(self.KB_FILE, token="TEST_COLAB_SECRET_TOKEN")
-        colab_client = TestClient(colab_mod.app)
-        forwarded_payloads: list[dict] = []
-
-        class _ProxyToColabAppHandler(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                return
-
-            def do_GET(self):
-                r = colab_client.get(self.path)
-                self.send_response(r.status_code)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(r.content)
-
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                raw_body = self.rfile.read(length)
-                forwarded_payloads.append(json.loads(raw_body.decode("utf-8")))
-                headers = {}
-                if self.headers.get("Authorization"):
-                    headers["Authorization"] = self.headers["Authorization"]
-                r = colab_client.post(self.path, json=forwarded_payloads[-1], headers=headers)
-                self.send_response(r.status_code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(r.content)
-
-        server = HTTPServer(("127.0.0.1", 0), _ProxyToColabAppHandler)
-        port = server.server_address[1]
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-
-        windows_client = TestClient(app)
-        env_patch = {
-            "REX_AI_MODE": "gemma",
-            "GEMMA_API_URL": f"http://127.0.0.1:{port}",
-            "GEMMA_API_TOKEN": "TEST_COLAB_SECRET_TOKEN",
-            "GEMMA_TIMEOUT_SECONDS": "10",
-        }
-
-        try:
-            with patch.dict(os.environ, env_patch):
-                r_health = windows_client.get("/health")
-                self.assertEqual(r_health.status_code, 200)
-                self.assertTrue(r_health.json()["colab_reachable"])
-
-                cases = [
-                    ("Who is the CEO of I-NET Secure Labs?", None, "english", "Gajapathy Chakaravarthy"),
-                    ("I-NET நிறுவனத்தின் CEO யார்?", None, "tamil", "Gajapathy Chakaravarthy"),
-                    ("I-NET office address enga iruku?", "tanglish", "tanglish", "Chennai"),
-                    ("I-NET Secure Labs की स्थापना कब हुई?", None, "hindi", "2008"),
-                    ("What is the salary for Senior Full Stack Engineer at I-NET?", None, "english", "info@inetcsc.com"),
-                ]
-
-                for msg, lang_hint, expected_lang, expected_snippet in cases:
-                    req = {"customer_message": msg}
-                    if lang_hint:
-                        req["language"] = lang_hint
-
-                    resp = windows_client.post("/chat", json=req)
-                    self.assertEqual(resp.status_code, 200, resp.text)
-                    data = resp.json()
-                    self.assertTrue(data["success"])
-                    self.assertEqual(data["detected_language"], expected_lang)
-                    self.assertIn(expected_snippet, data["ai_response"])
-
-                    # Windows sends ONLY {"message", "max_new_tokens"} WITHOUT local KB injection
-                    outbound = forwarded_payloads[-1]
-                    self.assertEqual(set(outbound.keys()), {"message", "max_new_tokens"})
-                    self.assertEqual(outbound["max_new_tokens"], 150)
-                    self.assertNotIn("I-NET Secure Labs Knowledge Base Context:", outbound["message"])
-
-                    # Colab injected focused KB chunks into the prompt given to Gemma
-                    prompt_to_gemma = colab_mod.gemma_processor.captured_prompts[-1]
-                    self.assertIn("I-NET Secure Labs Knowledge Base Context:", prompt_to_gemma)
-                    self.assertIn(f"Customer language: {expected_lang}", prompt_to_gemma)
-                    self.assertIn(f"Customer message: {msg}", prompt_to_gemma)
-                    self.assertLess(len(prompt_to_gemma), 3600)
-
-                # Confirm mock mode & 422 validation stay intact
-                bad = windows_client.post("/chat", json={"customer_message": "   "})
-                self.assertEqual(bad.status_code, 422)
-
-            with patch.dict(os.environ, {"REX_AI_MODE": "mock"}):
-                mock_resp = windows_client.post(
-                    "/chat",
-                    json={"customer_message": "Where is my order?"},
+            if self.path == "/v1/chat/completions":
+                self._send_json(
+                    200,
+                    {
+                        "id": "chatcmpl-test",
+                        "choices": [
+                            {"index": 0, "message": {"role": "assistant", "content": state.reply_text}}
+                        ],
+                    },
                 )
-                self.assertEqual(mock_resp.status_code, 200)
-                self.assertTrue(mock_resp.json()["success"])
+            elif self.path == "/api/chat":
+                self._send_json(
+                    200,
+                    {"message": {"role": "assistant", "content": state.reply_text}},
+                )
+            elif self.path == "/chat":
+                self._send_json(200, {"response": state.reply_text, "response_time": 0.12})
+            else:
+                self._send_json(404, {"detail": "not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, state
+
+
+class TestKnowledgeBaseStartupAndSecurity(unittest.TestCase):
+    def test_kb_sanitized_and_loaded_in_ram_without_disk_reads_on_query(self) -> None:
+        kb_file = REPO_ROOT / "backend" / "knowledge_base" / "inet_knowledge.md"
+        self.assertTrue(kb_file.exists())
+        text = kb_file.read_text(encoding="utf-8")
+        self.assertIn("I-NET Secure Labs", text)
+        self.assertNotIn("password=123456", text)
+
+        retriever = InMemoryKnowledgeRetriever(primary_path=kb_file)
+        retriever.load_once(force=True)
+        self.assertTrue(retriever.loaded)
+        self.assertGreater(len(retriever.chunks), 3)
+
+        read_count = 0
+        orig_read_text = Path.read_text
+
+        def spy_read_text(path_self: Path, *args, **kwargs):
+            nonlocal read_count
+            if path_self.name == "inet_knowledge.md":
+                read_count += 1
+            return orig_read_text(path_self, *args, **kwargs)
+
+        with patch.object(Path, "read_text", new=spy_read_text):
+            ctx_en, meta_en = retriever.retrieve("Where is I-NET Secure Labs Chennai office address?")
+            ctx_ta, meta_ta = retriever.retrieve("நிறுவனத்தின் சேவைகள் மற்றும் அலுவலக முகவரி என்ன?")
+            ctx_tg, meta_tg = retriever.retrieve("Chennai office address enga iruku")
+            ctx_hi, meta_hi = retriever.retrieve("कंपनी का पता और फोन नंबर बताओ")
+            ctx_hi_greet, meta_greet = retriever.retrieve("hi hello")
+
+        self.assertEqual(read_count, 0)
+        self.assertIn("Arumbakkam", ctx_en)
+        self.assertGreaterEqual(meta_en["chunk_count"], 1)
+        self.assertGreaterEqual(meta_ta["chunk_count"], 1)
+        self.assertGreaterEqual(meta_tg["chunk_count"], 1)
+        self.assertGreaterEqual(meta_hi["chunk_count"], 1)
+        self.assertEqual(meta_greet["chunk_count"], 0)
+        self.assertIn("greeting", ctx_hi_greet.lower())
+
+
+class TestSingleSwitchProviders(unittest.TestCase):
+    def test_single_env_switch_across_all_providers(self) -> None:
+        server, thread, state = _start_stub_server()
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        try:
+            env_overrides = {
+                "AI_PROVIDER": "local_qwen",
+                "LOCAL_AI_URL": base_url,
+                "LOCAL_AI_MODEL": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                "LOCAL_AI_API_KEY": "secret-local-token",
+                "COLAB_API_URL": base_url,
+                "COLAB_MODEL": "google/gemma-3-4b-it",
+                "COLAB_API_TOKEN": "secret-colab-token",
+                "COLAB_API_FORMAT": "chat",
+                "KAGGLE_API_URL": base_url,
+                "KAGGLE_MODEL": "kaggle-qwen-gemma-gpu",
+                "KAGGLE_API_TOKEN": "secret-kaggle-token",
+                "KAGGLE_API_FORMAT": "chat",
+                "OLLAMA_BASE_URL": base_url,
+                "OLLAMA_MODEL": "qwen2.5:1.5b",
+                "OPENAI_BASE_URL": base_url,
+                "OPENAI_MODEL": "gpt-4o-mini",
+                "OPENAI_API_KEY": "secret-openai-token",
+                "AI_BASE_URL": "",
+                "AI_API_KEY": "",
+                "AI_TIMEOUT_SECONDS": "15",
+                "KB_ENABLED": "true",
+            }
+            with patch.dict(os.environ, env_overrides, clear=False):
+                with TestClient(backend_main.app) as client:
+                    self.assertTrue(kb_retriever.loaded)
+                    health_resp = client.get("/health")
+                    self.assertEqual(health_resp.status_code, 200)
+                    health_data = health_resp.json()
+                    self.assertEqual(health_data["ai_provider"], "local_qwen")
+                    self.assertEqual(health_data["ai_model"], "qwen2.5-1.5b-instruct-q4_k_m.gguf")
+                    self.assertTrue(health_data["ai_service_reachable"])
+                    self.assertTrue(health_data["kb_loaded"])
+
+                    # 1a. local_qwen -> POST /v1/chat/completions
+                    res_local = client.post(
+                        "/chat",
+                        json={"customer_message": "Where is your Chennai office located?"},
+                    )
+                    self.assertEqual(res_local.status_code, 200)
+                    self.assertEqual(res_local.json()["detected_language"], "english")
+                    path, headers, payload = state.requests[-1]
+                    self.assertEqual(path, "/v1/chat/completions")
+                    self.assertEqual(headers.get("authorization"), "Bearer secret-local-token")
+                    self.assertEqual(payload["model"], "qwen2.5-1.5b-instruct-q4_k_m.gguf")
+                    self.assertIn("Arumbakkam", payload["messages"][1]["content"])
+
+                    # 1b. Backward-compatible local_ai alias -> local_qwen
+                    os.environ["AI_PROVIDER"] = "local_ai"
+                    self.assertEqual(get_ai_mode(), "local_qwen")
+
+                    # 2. Switch ONE flag -> colab (/chat + Colab token + ngrok header)
+                    os.environ["AI_PROVIDER"] = "colab"
+                    res_colab = client.post("/chat", json={"customer_message": "Where is your office?"})
+                    self.assertEqual(res_colab.status_code, 200)
+                    path, headers, payload = state.requests[-1]
+                    self.assertEqual(path, "/chat")
+                    self.assertEqual(headers.get("authorization"), "Bearer secret-colab-token")
+                    self.assertEqual(headers.get("ngrok-skip-browser-warning"), "true")
+                    self.assertIn("message", payload)
+                    self.assertIn("max_new_tokens", payload)
+
+                    # 3a. Switch ONE flag -> kaggle in chat mode (/chat + Kaggle token + tunnel headers)
+                    os.environ["AI_PROVIDER"] = "kaggle"
+                    os.environ["KAGGLE_API_FORMAT"] = "chat"
+                    self.assertTrue(client.get("/health").json()["ai_service_reachable"])
+                    res_kaggle_chat = client.post("/chat", json={"customer_message": "Where is your office?"})
+                    self.assertEqual(res_kaggle_chat.status_code, 200)
+                    path, headers, payload = state.requests[-1]
+                    self.assertEqual(path, "/chat")
+                    self.assertEqual(headers.get("authorization"), "Bearer secret-kaggle-token")
+                    self.assertEqual(headers.get("bypass-tunnel-reminder"), "true")
+                    self.assertIn("message", payload)
+                    self.assertIn("max_new_tokens", payload)
+
+                    # 3b. Switch KAGGLE_API_FORMAT=openai -> /v1/chat/completions with KAGGLE_MODEL
+                    os.environ["KAGGLE_API_FORMAT"] = "openai"
+                    res_kaggle_oai = client.post("/chat", json={"customer_message": "Tell me about Corpzee"})
+                    self.assertEqual(res_kaggle_oai.status_code, 200)
+                    path, headers, payload = state.requests[-1]
+                    self.assertEqual(path, "/v1/chat/completions")
+                    self.assertEqual(headers.get("authorization"), "Bearer secret-kaggle-token")
+                    self.assertEqual(payload["model"], "kaggle-qwen-gemma-gpu")
+
+                    # 4. Switch ONE flag -> ollama (/api/chat)
+                    os.environ["AI_PROVIDER"] = "ollama"
+                    res_ollama = client.post("/chat", json={"customer_message": "Tell me about Corpzee"})
+                    self.assertEqual(res_ollama.status_code, 200)
+                    path, _, payload = state.requests[-1]
+                    self.assertEqual(path, "/api/chat")
+                    self.assertEqual(payload["model"], "qwen2.5:1.5b")
+                    self.assertFalse(payload["stream"])
+
+                    # 5. Switch ONE flag -> openai_compat (/v1/chat/completions)
+                    os.environ["AI_PROVIDER"] = "openai_compat"
+                    res_oai = client.post("/chat", json={"customer_message": "What services do you offer?"})
+                    self.assertEqual(res_oai.status_code, 200)
+                    path, headers, payload = state.requests[-1]
+                    self.assertEqual(path, "/v1/chat/completions")
+                    self.assertEqual(headers.get("authorization"), "Bearer secret-openai-token")
+                    self.assertEqual(payload["model"], "gpt-4o-mini")
+
+                    # 6. Switch ONE flag -> mock (in-process deterministic Tamil reply)
+                    os.environ["AI_PROVIDER"] = "mock"
+                    res_mock = client.post(
+                        "/chat",
+                        json={"customer_message": "உங்கள் அலுவலக முகவரி என்ன?"},
+                    )
+                    self.assertEqual(res_mock.status_code, 200)
+                    self.assertEqual(res_mock.json()["detected_language"], "tamil")
+                    self.assertIn("சென்னை", res_mock.json()["ai_response"])
+
+                    # 7. Fast greeting bypasses upstream + repeated question hits RAM cache
+                    before_count = len(state.requests)
+                    os.environ["AI_PROVIDER"] = "local_qwen"
+                    res_greet = client.post("/chat", json={"customer_message": "hiiiii"})
+                    self.assertEqual(res_greet.status_code, 200)
+                    self.assertEqual(res_greet.json()["detected_language"], "english")
+                    self.assertEqual(len(state.requests), before_count)
+
+                    res_repeat = client.post(
+                        "/chat",
+                        json={"customer_message": "Where is your Chennai office located?"},
+                    )
+                    self.assertEqual(res_repeat.status_code, 200)
+                    self.assertEqual(len(state.requests), before_count)
         finally:
             server.shutdown()
             server.server_close()
+            thread.join(timeout=2)
 
-    def test_dominant_language_detection_mixed_and_response_badge(self) -> None:
-        colab_mod = _load_colab_server_module(self.KB_FILE, token="TEST_COLAB_SECRET_TOKEN")
+    def test_code_flag_active_ai_adapter_switches_between_colab_kaggle_and_qwen(self) -> None:
+        from backend import providers
 
-        detection_cases = [
-            # Pure Tamil & Tamil-dominant mixed (Tamil grammar + English brand/tech nouns)
-            ("என்னுடைய ஆர்டர் இன்னும் டெலிவரி ஆகவில்லை. என்ன செய்வது?", "tamil"),
-            ("I-NET CEO யார்?", "tamil"),
-            ("Corpzee portal பத்தி சொல்லுங்க", "tamil"),
-            # Pure Tanglish & Tanglish-dominant mixed
-            ("En order innum delivery aagala. Enna panrathu?", "tanglish"),
-            ("I-NET office chennai-la enga iruku? Contact number sollunga", "tanglish"),
-            ("I-NET services evlo states-la iruku?", "tanglish"),
-            # Pure Hindi & Hindi-dominant mixed
-            ("मेरा ऑर्डर अभी तक डिलीवर नहीं हुआ है। मुझे क्या करना चाहिए?", "hindi"),
-            ("I-NET की services क्या हैं और office कहाँ है?", "hindi"),
-            # English & English-dominant mixed (minor trailing non-English greeting/thanks)
-            ("Where is my order? It has not been delivered yet.", "english"),
-            ("Tell me about all I-NET surveillance services and biometric systems in detail please, நன்றி", "english"),
-            ("Please describe all ISO certifications and government election projects across India, vanakkam", "english"),
-            ("Can you explain all video analytics and smart city projects in detail please, धन्यवाद", "english"),
-        ]
+        with patch.dict(
+            os.environ,
+            {
+                "AI_PROVIDER": "local_qwen",
+                "COLAB_API_URL": "http://127.0.0.1:9001",
+                "KAGGLE_API_URL": "http://127.0.0.1:9002",
+                "LOCAL_AI_URL": "http://127.0.0.1:9003",
+            },
+            clear=False,
+        ):
+            with patch.object(providers, "ACTIVE_AI_ADAPTER", "kaggle"):
+                cfg = providers.get_provider_settings()
+                self.assertEqual(cfg.provider, "kaggle")
+                self.assertEqual(cfg.base_url, "http://127.0.0.1:9002")
 
-        for text, expected in detection_cases:
-            self.assertEqual(ai_engine.detect_language(text), expected, msg=f"Backend failed on {text!r}")
-            self.assertEqual(colab_mod.detect_language(text), expected, msg=f"Colab failed on {text!r}")
+            with patch.object(providers, "ACTIVE_AI_ADAPTER", "colab"):
+                cfg = providers.get_provider_settings()
+                self.assertEqual(cfg.provider, "colab")
+                self.assertEqual(cfg.base_url, "http://127.0.0.1:9001")
 
-        # Prompt instruction passes detected language consistently even for language="auto"
-        prompt_ta, _, meta_ta = colab_mod._build_grounded_prompt("Corpzee portal பத்தி சொல்லுங்க")
-        self.assertEqual(meta_ta["language"], "tamil")
-        self.assertIn("Customer language: tamil", prompt_ta)
-        self.assertIn("Respond STRICTLY in natural Tamil script", prompt_ta)
+            with patch.object(providers, "ACTIVE_AI_ADAPTER", "local_qwen"):
+                cfg = providers.get_provider_settings()
+                self.assertEqual(cfg.provider, "local_qwen")
+                self.assertEqual(cfg.base_url, "http://127.0.0.1:9003")
 
-        prompt_tg, _, meta_tg = colab_mod._build_grounded_prompt("I-NET office chennai-la enga iruku?")
-        self.assertEqual(meta_tg["language"], "tanglish")
-        self.assertIn("Customer language: tanglish", prompt_tg)
-        self.assertIn("Respond STRICTLY in natural Tanglish ONLY", prompt_tg)
+    def test_missing_kaggle_url_returns_config_error(self) -> None:
+        from backend import providers
 
-        # Response badge reflects the ACTUAL response language even if upstream model drifts
+        with patch.dict(
+            os.environ,
+            {"AI_PROVIDER": "kaggle", "KAGGLE_API_URL": "", "AI_BASE_URL": ""},
+            clear=False,
+        ):
+            self.assertFalse(providers.is_provider_configured())
+            with TestClient(backend_main.app) as client:
+                resp = client.post(
+                    "/chat",
+                    json={"customer_message": "Where is your Chennai office?"},
+                )
+                self.assertEqual(resp.status_code, 503)
+                self.assertIn("KAGGLE_API_URL", resp.json()["detail"])
+
+    def test_live_dotenv_hot_reload_switches_between_adapters(self) -> None:
+        import tempfile
+        from backend import providers
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_env = Path(tmpdir) / ".env"
+            tmp_env.write_text(
+                "AI_PROVIDER=local_qwen\n"
+                "LOCAL_AI_URL=http://127.0.0.1:8000\n"
+                "COLAB_API_URL=https://colab-example.ngrok-free.app\n"
+                "KAGGLE_API_URL=https://kaggle-example.ngrok-free.app\n",
+                encoding="utf-8",
+            )
+            with (
+                patch.object(providers, "ENV_FILE_PATH", tmp_env),
+                patch.object(providers, "_INITIAL_DOTENV", {"AI_PROVIDER": "local_qwen"}),
+                patch.object(providers, "_CACHED_ENV_SIG", None),
+                patch.object(providers, "_CACHED_DOTENV", {}),
+            ):
+                self.assertEqual(providers.get_provider_settings().provider, "local_qwen")
+
+                tmp_env.write_text(
+                    "AI_PROVIDER=colab\n"
+                    "LOCAL_AI_URL=http://127.0.0.1:8000\n"
+                    "COLAB_API_URL=https://colab-example.ngrok-free.app\n"
+                    "KAGGLE_API_URL=https://kaggle-example.ngrok-free.app\n",
+                    encoding="utf-8",
+                )
+                cfg_colab = providers.get_provider_settings()
+                self.assertEqual(cfg_colab.provider, "colab")
+                self.assertEqual(cfg_colab.base_url, "https://colab-example.ngrok-free.app")
+
+                tmp_env.write_text(
+                    "AI_PROVIDER=kaggle\n"
+                    "LOCAL_AI_URL=http://127.0.0.1:8000\n"
+                    "COLAB_API_URL=https://colab-example.ngrok-free.app\n"
+                    "KAGGLE_API_URL=https://kaggle-example.ngrok-free.app\n",
+                    encoding="utf-8",
+                )
+                cfg_kaggle = providers.get_provider_settings()
+                self.assertEqual(cfg_kaggle.provider, "kaggle")
+                self.assertEqual(cfg_kaggle.base_url, "https://kaggle-example.ngrok-free.app")
+
+    def test_legacy_gemini_mode_is_rejected_cleanly(self) -> None:
+        with patch.dict(os.environ, {"AI_PROVIDER": "gemini"}, clear=False):
+            with self.assertRaises(AIConfigurationError):
+                get_ai_mode()
+
+
+class TestLanguageDetectionAndVerification(unittest.TestCase):
+    def test_multilingual_detection_and_response_badge_guard(self) -> None:
+        self.assertEqual(detect_language("வணக்கம், உங்கள் அலுவலகம் எங்கே உள்ளது?"), "tamil")
+        self.assertEqual(detect_language("Vanakkam bro, Chennai office enga iruku?"), "tanglish")
+        self.assertEqual(detect_language("नमस्ते, आपका ऑफिस कहां है?"), "hindi")
+        self.assertEqual(detect_language("What AI solutions do you provide?"), "english")
+
+        lang, is_mixed = analyze_language("I-NET office address enga iruku sollunga please")
+        self.assertEqual(lang, "tanglish")
+        self.assertTrue(is_mixed)
+
         self.assertEqual(
-            ai_engine.detect_response_language("I-NET தலைமையகம் சென்னையில் உள்ளது.", "english"),
-            "tamil",
-        )
-        self.assertEqual(
-            ai_engine.detect_response_language("I-NET head office Chennai-la iruku.", "english"),
+            detect_response_language("I-NET office Arumbakkam Chennai-la iruku bro.", "tanglish"),
             "tanglish",
         )
         self.assertEqual(
-            ai_engine.detect_response_language("I-NET की स्थापना 2008 में हुई थी।", "english"),
-            "hindi",
-        )
-        self.assertEqual(
-            ai_engine.detect_response_language(
-                "Our head office is located in Chennai. Please contact us for help.",
-                "tanglish",
-            ),
+            detect_response_language("I-NET Secure Labs is located in Arumbakkam, Chennai.", "tanglish"),
             "english",
         )
 
-        # _parse_colab_response reports actual reply language when model ignored hint
-        drifted_lang, _ = ai_engine._parse_colab_response(
-            {
-                "response": "Our head office is located in Chennai. Please reach out for assistance.",
-                "response_time": 1.1,
-            },
-            expected_language="tanglish",
-        )
-        self.assertEqual(drifted_lang, "english")
+
+class TestAiServiceApp(unittest.TestCase):
+    def test_ai_service_endpoints_and_bearer_auth(self) -> None:
+        ai_mod = _load_ai_service_module()
+
+        class DummyLlama:
+            def create_chat_completion(self, messages, max_tokens, temperature):
+                return {
+                    "id": "cmpl-local-1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "Chennai Arumbakkam"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 24, "completion_tokens": 3},
+                }
+
+        with patch.object(ai_mod.runtime, "load", lambda: None):
+            with patch.dict(os.environ, {"AI_API_KEY": "test-local-secret"}, clear=False):
+                ai_mod.runtime.llm = DummyLlama()
+                ai_mod.runtime.model_name = "qwen2.5-3b-instruct-q4_k_m.gguf"
+                ai_mod.runtime.load_time_seconds = 1.25
+                ai_mod.runtime.load_error = None
+
+                with TestClient(ai_mod.app) as client:
+                    health = client.get("/health")
+                    self.assertEqual(health.status_code, 200)
+                    self.assertTrue(health.json()["model_loaded"])
+                    self.assertEqual(health.json()["runtime"], "llama-cpp-python")
+
+                    unauth = client.post(
+                        "/v1/chat/completions",
+                        json={"messages": [{"role": "user", "content": "Hello"}]},
+                    )
+                    self.assertEqual(unauth.status_code, 401)
+
+                    ok_oai = client.post(
+                        "/v1/chat/completions",
+                        headers={"Authorization": "Bearer test-local-secret"},
+                        json={"messages": [{"role": "user", "content": "Where is office?"}]},
+                    )
+                    self.assertEqual(ok_oai.status_code, 200)
+                    self.assertEqual(
+                        ok_oai.json()["choices"][0]["message"]["content"],
+                        "Chennai Arumbakkam",
+                    )
+
+                    ok_chat = client.post(
+                        "/chat",
+                        headers={"Authorization": "Bearer test-local-secret"},
+                        json={"message": "Where is office?", "max_new_tokens": 64},
+                    )
+                    self.assertEqual(ok_chat.status_code, 200)
+                    self.assertEqual(ok_chat.json()["response"], "Chennai Arumbakkam")
+
+                # Degraded state when model is not loaded
+                ai_mod.runtime.llm = None
+                ai_mod.runtime.load_error = "Missing test weights"
+                with TestClient(ai_mod.app) as client_degraded:
+                    health_down = client_degraded.get("/health")
+                    self.assertEqual(health_down.json()["status"], "degraded")
+                    chat_down = client_degraded.post(
+                        "/v1/chat/completions",
+                        headers={"Authorization": "Bearer test-local-secret"},
+                        json={"messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    self.assertEqual(chat_down.status_code, 503)
 
 
 if __name__ == "__main__":

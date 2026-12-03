@@ -5,8 +5,17 @@
 
 const STORAGE_KEY_VOICE_SETTINGS = "rex_browser_voice_settings";
 
+export const VOICE_PROFILES = [
+  { id: "female", label: "Female", description: "Warm clear tone" },
+  { id: "male", label: "Male", description: "Steady deeper tone" },
+  { id: "baby", label: "Baby", description: "Light playful tone" },
+];
+
+const VALID_VOICE_PROFILES = new Set(VOICE_PROFILES.map((p) => p.id));
+
 export const DEFAULT_VOICE_SETTINGS = {
   autoSpeakReplies: true,
+  voiceProfile: "female",
   speechRate: 1.0,
   englishVoiceURI: "",
   tamilVoiceURI: "",
@@ -57,9 +66,13 @@ export function loadVoiceSettings() {
     const raw = window.localStorage.getItem(STORAGE_KEY_VOICE_SETTINGS);
     if (!raw) return { ...DEFAULT_VOICE_SETTINGS };
     const parsed = JSON.parse(raw);
+    const profile = VALID_VOICE_PROFILES.has(parsed.voiceProfile)
+      ? parsed.voiceProfile
+      : DEFAULT_VOICE_SETTINGS.voiceProfile;
     return {
       ...DEFAULT_VOICE_SETTINGS,
       ...parsed,
+      voiceProfile: profile,
       speechRate:
         typeof parsed.speechRate === "number"
           ? Math.min(1.5, Math.max(0.7, parsed.speechRate))
@@ -75,6 +88,9 @@ export function saveVoiceSettings(nextSettings) {
     ...DEFAULT_VOICE_SETTINGS,
     ...nextSettings,
   };
+  if (!VALID_VOICE_PROFILES.has(merged.voiceProfile)) {
+    merged.voiceProfile = DEFAULT_VOICE_SETTINGS.voiceProfile;
+  }
   try {
     window.localStorage.setItem(STORAGE_KEY_VOICE_SETTINGS, JSON.stringify(merged));
   } catch {
@@ -256,5 +272,101 @@ export function detectTranscriptLanguage(text = "") {
   }
 
   return "english";
+}
+
+const FEMALE_VOICE_HINTS =
+  /\b(female|zira|heera|kalpana|neerja|swara|pallavi|aria|jenny|samantha|susan|hazel|sara|karen|veena|lekha|meera|aditi|raveena|shreya|priya|anjali|kavya|woman|girl|natural)\b/i;
+const MALE_VOICE_HINTS =
+  /\b(male|david|mark|ravi|hemant|prabhat|madhur|valluvar|george|daniel|alex|ryan|guy|thomas|arjun|karthik|suresh|man|boy)\b/i;
+const BABY_VOICE_HINTS = /\b(baby|child|kid|junior)\b/i;
+
+function pickVoiceByProfile(voices, langPrefix, profile, preferredURI) {
+  if (!Array.isArray(voices) || voices.length === 0) return null;
+
+  if (preferredURI) {
+    const exact = voices.find((v) => v.voiceURI === preferredURI);
+    if (exact) return exact;
+  }
+
+  const langMatches = voices.filter((v) =>
+    String(v.lang || "").toLowerCase().startsWith(langPrefix)
+  );
+  const pool = langMatches.length > 0 ? langMatches : voices;
+
+  if (profile === "male") {
+    return pool.find((v) => MALE_VOICE_HINTS.test(v.name || "")) || pool[0];
+  }
+  if (profile === "baby") {
+    return (
+      pool.find((v) => BABY_VOICE_HINTS.test(v.name || "")) ||
+      pool.find((v) => FEMALE_VOICE_HINTS.test(v.name || "")) ||
+      pool[0]
+    );
+  }
+  return pool.find((v) => FEMALE_VOICE_HINTS.test(v.name || "")) || pool[0];
+}
+
+/**
+ * Configure a SpeechSynthesisUtterance with language matching and the selected
+ * Female, Male, or Baby voice persona.
+ */
+export function configureUtteranceVoice(
+  utterance,
+  { detectedLanguage = "english", voiceSettings = DEFAULT_VOICE_SETTINGS, availableVoices = [] } = {}
+) {
+  const isTamil = detectedLanguage === "tamil";
+  const isHindi = detectedLanguage === "hindi";
+  const langTag = isTamil ? "ta-IN" : isHindi ? "hi-IN" : "en-IN";
+  const prefix = isTamil ? "ta" : isHindi ? "hi" : "en";
+  const profile = VALID_VOICE_PROFILES.has(voiceSettings?.voiceProfile)
+    ? voiceSettings.voiceProfile
+    : "female";
+  const baseRate = Number(voiceSettings?.speechRate) || 1.0;
+
+  const preferredURI = isTamil
+    ? voiceSettings?.tamilVoiceURI
+    : isHindi
+      ? voiceSettings?.hindiVoiceURI
+      : voiceSettings?.englishVoiceURI;
+
+  const chosenVoice = pickVoiceByProfile(availableVoices, prefix, profile, preferredURI);
+  utterance.lang = langTag;
+  if (chosenVoice) {
+    utterance.voice = chosenVoice;
+  }
+
+  const voiceName = chosenVoice?.name || "";
+  if (profile === "male") {
+    const looksMale = MALE_VOICE_HINTS.test(voiceName);
+    utterance.pitch = looksMale ? 0.92 : 0.72;
+    utterance.rate = Math.max(0.7, Math.min(1.5, baseRate * 0.96));
+  } else if (profile === "baby") {
+    utterance.pitch = BABY_VOICE_HINTS.test(voiceName) ? 1.35 : 1.75;
+    utterance.rate = Math.max(0.7, Math.min(1.5, baseRate * 1.12));
+  } else {
+    const looksFemale = FEMALE_VOICE_HINTS.test(voiceName);
+    utterance.pitch = looksFemale ? 1.08 : 1.18;
+    utterance.rate = Math.max(0.7, Math.min(1.5, baseRate));
+  }
+
+  return utterance;
+}
+
+const ADAPTER_LABELS = {
+  local_qwen: "Local Qwen",
+  local_ai: "Local Qwen",
+  qwen: "Local Qwen",
+  colab: "Google Colab",
+  google_colab: "Google Colab",
+  kaggle: "Kaggle Notebook",
+  kaggle_notebook: "Kaggle Notebook",
+  ollama: "Ollama",
+  openai_compat: "OpenAI-Compatible API",
+  mock: "Offline Mock",
+};
+
+export function formatAdapterLabel(provider = "") {
+  const key = String(provider || "").trim().toLowerCase();
+  return ADAPTER_LABELS[key] || (provider ? String(provider) : "AI Service");
 }
 

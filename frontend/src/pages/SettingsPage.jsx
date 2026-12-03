@@ -15,6 +15,9 @@ import {
   saveBackendUrl,
 } from "../services/api";
 import {
+  VOICE_PROFILES,
+  configureUtteranceVoice,
+  formatAdapterLabel,
   getSpeechRecognitionConstructor,
   isSpeechSynthesisSupported,
 } from "../utils/helpers";
@@ -78,24 +81,15 @@ export default function SettingsPage({
       lang === "tamil"
         ? "வணக்கம்! ஐ-நெட் செக்யூர் லேப்ஸ் ரெக்ஸ் குரல் உதவியாளருக்கு வரவேற்கிறோம்."
         : lang === "hindi"
-        ? "नमस्ते! आई-नेट सिक्योर लैब्स के रेक्स वॉयस असिस्टेंट में आपका स्वागत है।"
-        : "Hello! Welcome to I-NET Secure Labs REX Voice Assistant.";
+          ? "नमस्ते! आई-नेट सिक्योर लैब्स के रेक्स वॉयस असिस्टेंट में आपका स्वागत है।"
+          : "Hello! Welcome to I-NET Secure Labs REX Voice Assistant.";
 
     const utterance = new window.SpeechSynthesisUtterance(sampleText);
-    utterance.rate = voiceSettings.speechRate || 1.0;
-    utterance.lang =
-      lang === "tamil" ? "ta-IN" : lang === "hindi" ? "hi-IN" : "en-IN";
-
-    const desiredURI =
-      lang === "tamil"
-        ? voiceSettings.tamilVoiceURI
-        : lang === "hindi"
-        ? voiceSettings.hindiVoiceURI
-        : voiceSettings.englishVoiceURI;
-    if (desiredURI) {
-      const matched = availableVoices.find((v) => v.voiceURI === desiredURI);
-      if (matched) utterance.voice = matched;
-    }
+    configureUtteranceVoice(utterance, {
+      detectedLanguage: lang,
+      voiceSettings,
+      availableVoices,
+    });
 
     window.speechSynthesis.speak(utterance);
   }
@@ -123,21 +117,19 @@ export default function SettingsPage({
           </div>
           <div className="flex items-center gap-2 text-[11px]">
             <span
-              className={`rounded-full border px-2.5 py-0.5 ${
-                sttSupported
+              className={`rounded-full border px-2.5 py-0.5 ${sttSupported
                   ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                   : "border-amber-500/30 bg-amber-500/10 text-amber-300"
-              }`}
+                }`}
             >
               <Mic className="mr-1 inline h-3 w-3" />
               {sttSupported ? "Mic Ready" : "Text Only"}
             </span>
             <span
-              className={`rounded-full border px-2.5 py-0.5 ${
-                ttsSupported
+              className={`rounded-full border px-2.5 py-0.5 ${ttsSupported
                   ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                   : "border-amber-500/30 bg-amber-500/10 text-amber-300"
-              }`}
+                }`}
             >
               {ttsSupported ? "Audio Ready" : "Audio Unavailable"}
             </span>
@@ -145,6 +137,37 @@ export default function SettingsPage({
         </div>
 
         <div className="mt-5 space-y-4">
+          {/* Voice Persona Selector: Female, Male, Baby */}
+          <div className="rounded-xl border border-slate-800 bg-[#060A13] p-3.5">
+            <p className="text-xs font-medium text-slate-100">
+              REX Voice Style
+            </p>
+            <p className="mt-0.5 text-[11px] text-slate-400">
+              Choose Female, Male, or Baby voice for spoken replies across all languages.
+            </p>
+            <div className="mt-3 grid grid-cols-3 gap-2.5">
+              {VOICE_PROFILES.map((profile) => {
+                const active = (voiceSettings.voiceProfile || "female") === profile.id;
+                return (
+                  <button
+                    key={profile.id}
+                    type="button"
+                    onClick={() => onUpdateVoiceSettings({ voiceProfile: profile.id })}
+                    className={`rounded-xl border px-3 py-2.5 text-left transition-all ${active
+                        ? "border-cyan-500/60 bg-cyan-500/15 text-slate-50 shadow-xs"
+                        : "border-slate-800 bg-[#0C1322] text-slate-300 hover:border-slate-700 hover:text-slate-100"
+                      }`}
+                  >
+                    <p className="text-xs font-semibold">{profile.label}</p>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      {profile.description}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <label className="flex items-center justify-between gap-4 rounded-xl border border-slate-800 bg-[#060A13] p-3.5 text-xs">
             <div>
               <p className="font-medium text-slate-100">
@@ -188,104 +211,109 @@ export default function SettingsPage({
             </select>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <div>
-              <label
-                htmlFor="speech-rate"
-                className="block text-xs font-medium text-slate-300"
-              >
-                Voice Speed ({voiceSettings.speechRate.toFixed(1)}x)
-              </label>
-              <input
-                id="speech-rate"
-                type="range"
-                min="0.7"
-                max="1.4"
-                step="0.1"
-                value={voiceSettings.speechRate}
-                onChange={(e) =>
-                  onUpdateVoiceSettings({ speechRate: Number(e.target.value) })
-                }
-                className="mt-2.5 w-full accent-cyan-400"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="english-voice"
-                className="block text-xs font-medium text-slate-300"
-              >
-                English / Tanglish Voice
-              </label>
-              <select
-                id="english-voice"
-                value={voiceSettings.englishVoiceURI}
-                onChange={(e) =>
-                  onUpdateVoiceSettings({ englishVoiceURI: e.target.value })
-                }
-                className="mt-1.5 w-full rounded-xl border border-slate-800 bg-[#060A13] px-3 py-2 text-xs text-slate-100 focus:outline-none"
-              >
-                <option value="" className="bg-[#090E1A]">System Default (en-IN)</option>
-                {englishVoices.map((v) => (
-                  <option key={v.voiceURI} value={v.voiceURI} className="bg-[#090E1A]">
-                    {v.name} ({v.lang})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label
-                htmlFor="tamil-voice"
-                className="block text-xs font-medium text-slate-300"
-              >
-                Tamil Voice
-              </label>
-              <select
-                id="tamil-voice"
-                value={voiceSettings.tamilVoiceURI}
-                onChange={(e) =>
-                  onUpdateVoiceSettings({ tamilVoiceURI: e.target.value })
-                }
-                className="mt-1.5 w-full rounded-xl border border-slate-800 bg-[#060A13] px-3 py-2 text-xs text-slate-100 focus:outline-none"
-              >
-                <option value="" className="bg-[#090E1A]">
-                  {tamilVoices.length > 0 ? "System Default (ta-IN)" : "No Tamil OS voice found"}
-                </option>
-                {tamilVoices.map((v) => (
-                  <option key={v.voiceURI} value={v.voiceURI} className="bg-[#090E1A]">
-                    {v.name} ({v.lang})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label
-                htmlFor="hindi-voice"
-                className="block text-xs font-medium text-slate-300"
-              >
-                Hindi Voice
-              </label>
-              <select
-                id="hindi-voice"
-                value={voiceSettings.hindiVoiceURI || ""}
-                onChange={(e) =>
-                  onUpdateVoiceSettings({ hindiVoiceURI: e.target.value })
-                }
-                className="mt-1.5 w-full rounded-xl border border-slate-800 bg-[#060A13] px-3 py-2 text-xs text-slate-100 focus:outline-none"
-              >
-                <option value="" className="bg-[#090E1A]">
-                  {hindiVoices.length > 0 ? "System Default (hi-IN)" : "No Hindi OS voice found"}
-                </option>
-                {hindiVoices.map((v) => (
-                  <option key={v.voiceURI} value={v.voiceURI} className="bg-[#090E1A]">
-                    {v.name} ({v.lang})
-                  </option>
-                ))}
-              </select>
-            </div>
+          <div className="rounded-xl border border-slate-800 bg-[#060A13] p-3.5">
+            <label
+              htmlFor="speech-rate"
+              className="block text-xs font-medium text-slate-300"
+            >
+              Voice Speed ({voiceSettings.speechRate.toFixed(1)}x)
+            </label>
+            <input
+              id="speech-rate"
+              type="range"
+              min="0.7"
+              max="1.4"
+              step="0.1"
+              value={voiceSettings.speechRate}
+              onChange={(e) =>
+                onUpdateVoiceSettings({ speechRate: Number(e.target.value) })
+              }
+              className="mt-2.5 w-full max-w-xs accent-cyan-400"
+            />
           </div>
+
+          <details className="rounded-xl border border-slate-800 bg-[#060A13] p-3.5">
+            <summary className="cursor-pointer text-xs font-medium text-slate-300 hover:text-slate-100">
+              Advanced system voice overrides (optional)
+            </summary>
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div>
+                <label
+                  htmlFor="english-voice"
+                  className="block text-xs font-medium text-slate-300"
+                >
+                  English / Tanglish Voice
+                </label>
+                <select
+                  id="english-voice"
+                  value={voiceSettings.englishVoiceURI}
+                  onChange={(e) =>
+                    onUpdateVoiceSettings({ englishVoiceURI: e.target.value })
+                  }
+                  className="mt-1.5 w-full rounded-xl border border-slate-800 bg-[#0C1322] px-3 py-2 text-xs text-slate-100 focus:outline-none"
+                >
+                  <option value="" className="bg-[#090E1A]">Auto by Voice Style</option>
+                  {englishVoices.map((v) => (
+                    <option key={v.voiceURI} value={v.voiceURI} className="bg-[#090E1A]">
+                      {v.name} ({v.lang})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="tamil-voice"
+                  className="block text-xs font-medium text-slate-300"
+                >
+                  Tamil Voice
+                </label>
+                <select
+                  id="tamil-voice"
+                  value={voiceSettings.tamilVoiceURI}
+                  onChange={(e) =>
+                    onUpdateVoiceSettings({ tamilVoiceURI: e.target.value })
+                  }
+                  className="mt-1.5 w-full rounded-xl border border-slate-800 bg-[#0C1322] px-3 py-2 text-xs text-slate-100 focus:outline-none"
+                >
+                  <option value="" className="bg-[#090E1A]">
+                    {tamilVoices.length > 0 ? "Auto by Voice Style" : "No Tamil OS voice found"}
+                  </option>
+                  {tamilVoices.map((v) => (
+                    <option key={v.voiceURI} value={v.voiceURI} className="bg-[#090E1A]">
+                      {v.name} ({v.lang})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="hindi-voice"
+                  className="block text-xs font-medium text-slate-300"
+                >
+                  Hindi Voice
+                </label>
+                <select
+                  id="hindi-voice"
+                  value={voiceSettings.hindiVoiceURI || ""}
+                  onChange={(e) =>
+                    onUpdateVoiceSettings({ hindiVoiceURI: e.target.value })
+                  }
+                  className="mt-1.5 w-full rounded-xl border border-slate-800 bg-[#0C1322] px-3 py-2 text-xs text-slate-100 focus:outline-none"
+                >
+                  <option value="" className="bg-[#090E1A]">
+                    {hindiVoices.length > 0 ? "Auto by Voice Style" : "No Hindi OS voice found"}
+                  </option>
+                  {hindiVoices.map((v) => (
+                    <option key={v.voiceURI} value={v.voiceURI} className="bg-[#090E1A]">
+                      {v.name} ({v.lang})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </details>
 
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
             <button
@@ -332,11 +360,10 @@ export default function SettingsPage({
             </h3>
           </div>
           <span
-            className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${
-              health?.reachable
+            className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${health?.reachable
                 ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                 : "border-rose-500/30 bg-rose-500/10 text-rose-300"
-            }`}
+              }`}
           >
             {health?.reachable ? "Connected" : "Offline"}
           </span>
@@ -386,29 +413,26 @@ export default function SettingsPage({
         </form>
 
         {health?.reachable ? (
-          <div className="mt-4 grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
+          <div className="mt-4 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
             <div className="rounded-xl border border-slate-800 bg-[#060A13] p-3">
-              <p className="text-slate-400">Active AI Model</p>
-              <p className="mt-1 truncate font-mono text-cyan-300">
-                {health.aiModel || health.aiMode}
-              </p>
-            </div>
-            <div className="rounded-xl border border-slate-800 bg-[#060A13] p-3">
-              <p className="text-slate-400">Model Runtime</p>
+              <p className="text-slate-400">Assistant Status</p>
               <p
-                className={`mt-1 font-medium ${
-                  health.aiConfigured ? "text-emerald-300" : "text-amber-300"
-                }`}
+                className={`mt-1 font-medium ${!health.aiConfigured
+                    ? "text-amber-300"
+                    : (health.aiServiceReachable ?? health.colabReachable) === false
+                      ? "text-amber-300"
+                      : "text-emerald-300"
+                  }`}
               >
                 {health.aiConfigured
-                  ? health.colabReachable === false
-                    ? "Inference tunnel offline"
-                    : "Online & Ready"
+                  ? (health.aiServiceReachable ?? health.colabReachable) === false
+                    ? `${formatAdapterLabel(health.aiProvider || health.aiMode)} offline`
+                    : `Online (${formatAdapterLabel(health.aiProvider || health.aiMode)})`
                   : "Configuration required"}
               </p>
             </div>
             <div className="rounded-xl border border-slate-800 bg-[#060A13] p-3">
-              <p className="text-slate-400">Languages</p>
+              <p className="text-slate-400">Supported Languages</p>
               <p className="mt-1 font-medium capitalize text-slate-100">
                 {health.supportedLanguages.join(", ")}
               </p>

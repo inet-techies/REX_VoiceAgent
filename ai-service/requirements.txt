@@ -1,0 +1,9 @@
+# Dedicated local AI inference service dependencies for REX_VoiceAgent
+# Install prebuilt CPU wheel (0.2.90 avoids MSVC 17.10 mutex ABI crash on Windows msvcp140 < 14.40):
+#   pip install --only-binary=llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu llama-cpp-python==0.2.90
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.32.0,<1.0.0
+pydantic>=2.9.0,<3.0.0
+python-dotenv>=1.0.0,<2.0.0
+llama-cpp-python==0.2.90
+
