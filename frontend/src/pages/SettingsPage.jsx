@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import {
   DEFAULT_BACKEND_URL,
+  buildTtsAudioUrl,
   getSavedBackendUrl,
   saveBackendUrl,
 } from "../services/api";
@@ -35,6 +36,7 @@ export default function SettingsPage({
   const [savedBanner, setSavedBanner] = useState(false);
   const [availableVoices, setAvailableVoices] = useState([]);
   const [voiceTestNote, setVoiceTestNote] = useState(null);
+  const testAudioRef = React.useRef(null);
 
   const sttSupported = Boolean(getSpeechRecognitionConstructor());
   const ttsSupported = isSpeechSynthesisSupported();
@@ -51,6 +53,11 @@ export default function SettingsPage({
     window.speechSynthesis.onvoiceschanged = loadVoices;
     return () => {
       window.speechSynthesis.onvoiceschanged = null;
+      if (testAudioRef.current) {
+        testAudioRef.current.pause();
+        testAudioRef.current.removeAttribute("src");
+        testAudioRef.current = null;
+      }
     };
   }, [ttsSupported]);
 
@@ -70,28 +77,61 @@ export default function SettingsPage({
   }
 
   function handleTestVoice(lang) {
-    if (!ttsSupported) {
-      setVoiceTestNote("Speech playback is not available in this browser.");
-      return;
-    }
     setVoiceTestNote(null);
-    window.speechSynthesis.cancel();
+    if (testAudioRef.current) {
+      testAudioRef.current.pause();
+      testAudioRef.current.removeAttribute("src");
+      testAudioRef.current = null;
+    }
+    if (ttsSupported) {
+      window.speechSynthesis.cancel();
+    }
 
     const sampleText =
       lang === "tamil"
-        ? "வணக்கம்! ஐ-நெட் செக்யூர் லேப்ஸ் ரெக்ஸ் குரல் உதவியாளருக்கு வரவேற்கிறோம்."
+        ? "ஹாய் வணக்கம்! நான் I-NET-ல இருந்து ரெக்ஸ் பேசுறேன் — சொல்லுங்க, என்ன விஷயம்?"
         : lang === "hindi"
-          ? "नमस्ते! आई-नेट सिक्योर लैब्स के रेक्स वॉयस असिस्टेंट में आपका स्वागत है।"
-          : "Hello! Welcome to I-NET Secure Labs REX Voice Assistant.";
+          ? "अरे हेलो! मैं I-NET से रेक्स बोल रहा हूँ — बताओ यार, आज क्या हेल्प चाहिए?"
+          : "Hey there! Rex here from I-NET — what's up? How can I help you out today?";
 
-    const utterance = new window.SpeechSynthesisUtterance(sampleText);
-    configureUtteranceVoice(utterance, {
-      detectedLanguage: lang,
-      voiceSettings,
-      availableVoices,
+    const playBrowserFallback = () => {
+      if (!ttsSupported) {
+        setVoiceTestNote("Speech playback is not available in this browser.");
+        return;
+      }
+      const utterance = new window.SpeechSynthesisUtterance(sampleText);
+      configureUtteranceVoice(utterance, {
+        detectedLanguage: lang,
+        voiceSettings,
+        availableVoices,
+      });
+      window.speechSynthesis.speak(utterance);
+    };
+
+    const ttsUrl = buildTtsAudioUrl({
+      text: sampleText,
+      language: lang,
+      voiceProfile: voiceSettings?.voiceProfile || "female",
+      speechRate: voiceSettings?.speechRate || 1.0,
     });
+    if (typeof Audio !== "undefined" && ttsUrl) {
+      const audio = new Audio(ttsUrl);
+      testAudioRef.current = audio;
+      audio.onended = () => {
+        if (testAudioRef.current === audio) testAudioRef.current = null;
+      };
+      audio.onerror = () => {
+        if (testAudioRef.current === audio) testAudioRef.current = null;
+        playBrowserFallback();
+      };
+      audio.play().catch(() => {
+        if (testAudioRef.current === audio) testAudioRef.current = null;
+        playBrowserFallback();
+      });
+      return;
+    }
 
-    window.speechSynthesis.speak(utterance);
+    playBrowserFallback();
   }
 
   const englishVoices = availableVoices.filter((v) =>

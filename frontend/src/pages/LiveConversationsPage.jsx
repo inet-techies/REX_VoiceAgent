@@ -20,7 +20,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { SAMPLE_VOICE_PROMPTS } from "../data/samplePrompts";
-import { sendChatMessage } from "../services/api";
+import { buildTtsAudioUrl, sendChatMessageStream } from "../services/api";
 import { LanguageBadge } from "../components/common/Badge";
 import {
   VOICE_PROFILES,
@@ -88,6 +88,7 @@ function getRecognitionLang(selectedLanguage) {
 export default function LiveConversationsPage({
   messages,
   onAppendMessages,
+  onUpdateMessage,
   onMarkMessageInterrupted,
   onClearChat,
   selectedLanguage,
@@ -133,6 +134,8 @@ export default function LiveConversationsPage({
   const requestTokenRef = useRef(0);
   const activeAbortControllerRef = useRef(null);
   const speechTokenRef = useRef(0);
+  const speechPendingCountRef = useRef(0);
+  const speechStreamActiveRef = useRef(false);
   const currentSpokenTextRef = useRef("");
   const currentSpokenMessageIdRef = useRef(null);
   const speechStartedAtRef = useRef(0);
@@ -140,6 +143,9 @@ export default function LiveConversationsPage({
   const lastSubmittedRef = useRef({ text: "", time: 0 });
   const recognitionRestartTimerRef = useRef(null);
   const interruptedResetTimerRef = useRef(null);
+  const activeAudioRef = useRef(null);
+  const audioQueueRef = useRef([]);
+  const isPlayingQueueRef = useRef(false);
 
   useEffect(() => {
     selectedLangRef.current = selectedLanguage;
@@ -210,6 +216,29 @@ export default function LiveConversationsPage({
 
   const stopSpeechOutput = useCallback(() => {
     speechTokenRef.current += 1;
+    speechPendingCountRef.current = 0;
+    speechStreamActiveRef.current = false;
+    isPlayingQueueRef.current = false;
+
+    const queued = audioQueueRef.current;
+    audioQueueRef.current = [];
+    for (const item of queued) {
+      if (item?.audio) {
+        item.audio.pause();
+        item.audio.onended = null;
+        item.audio.onerror = null;
+        item.audio.removeAttribute("src");
+      }
+    }
+
+    if (activeAudioRef.current) {
+      activeAudioRef.current.pause();
+      activeAudioRef.current.onended = null;
+      activeAudioRef.current.onerror = null;
+      activeAudioRef.current.removeAttribute("src");
+      activeAudioRef.current = null;
+    }
+
     if (isSpeechSynthesisSupported()) {
       window.speechSynthesis.cancel();
     }
@@ -480,69 +509,171 @@ export default function LiveConversationsPage({
     startRecognitionCycleRef.current = startRecognitionCycle;
   }, [startRecognitionCycle]);
 
-  const speakResponse = useCallback(
-    (text, detectedLanguage, messageId = null) => {
+  const finalizeSpeechState = useCallback(() => {
+    isSpeakingRef.current = false;
+    lastSpeechEndedAtRef.current = Date.now();
+    currentSpokenMessageIdRef.current = null;
+
+    if (callActiveRef.current) {
+      if (isMutedRef.current) {
+        setCallState("muted");
+      } else {
+        setCallState("listening");
+        if (!recognitionRef.current) {
+          startRecognitionCycle();
+        }
+      }
+    } else {
+      setCallState("idle");
+    }
+  }, [startRecognitionCycle]);
+
+  const speakChunk = useCallback(
+    (text, detectedLanguage, messageId = null, { appendQueue = false, force = false } = {}) => {
+      const cleanedChunk = (text || "").trim();
       const settings = voiceSettingsRef.current;
-      if (!settings?.autoSpeakReplies || !isSpeechSynthesisSupported()) {
+      if (!cleanedChunk || (!force && !settings?.autoSpeakReplies)) {
+        return false;
+      }
+
+      if (!appendQueue) {
+        stopSpeechOutput();
+        speechTokenRef.current += 1;
+        currentSpokenTextRef.current = cleanedChunk;
+      } else {
+        currentSpokenTextRef.current = `${currentSpokenTextRef.current} ${cleanedChunk}`.trim();
+      }
+
+      if (callActiveRef.current && !isMutedRef.current && !recognitionRef.current) {
+        startRecognitionCycle();
+      }
+
+      const mySpeechToken = speechTokenRef.current;
+      currentSpokenMessageIdRef.current = messageId;
+      speechStartedAtRef.current = Date.now();
+      speechPendingCountRef.current += 1;
+      isSpeakingRef.current = true;
+      setCallState("speaking");
+
+      const finishChunk = () => {
+        if (mySpeechToken !== speechTokenRef.current) {
+          return;
+        }
+        speechPendingCountRef.current = Math.max(0, speechPendingCountRef.current - 1);
+        if (!speechStreamActiveRef.current && speechPendingCountRef.current === 0) {
+          finalizeSpeechState();
+        }
+      };
+
+      const ttsUrl = buildTtsAudioUrl({
+        text: cleanedChunk,
+        language: detectedLanguage || "english",
+        voiceProfile: settings?.voiceProfile || "female",
+        speechRate: settings?.speechRate || 1.0,
+      });
+      const preloadedAudio = typeof Audio !== "undefined" && ttsUrl ? new Audio(ttsUrl) : null;
+      if (preloadedAudio) {
+        preloadedAudio.preload = "auto";
+      }
+
+      const playFallbackBrowser = () => {
+        if (mySpeechToken !== speechTokenRef.current) return;
+        if (!isSpeechSynthesisSupported()) {
+          isPlayingQueueRef.current = false;
+          finishChunk();
+          playNextAudio();
+          return;
+        }
+        const utterance = new window.SpeechSynthesisUtterance(cleanedChunk);
+        const voices = window.speechSynthesis.getVoices() || [];
+        configureUtteranceVoice(utterance, {
+          detectedLanguage,
+          voiceSettings: settings,
+          availableVoices: voices,
+        });
+        const doneBrowser = () => {
+          if (mySpeechToken !== speechTokenRef.current) return;
+          isPlayingQueueRef.current = false;
+          finishChunk();
+          playNextAudio();
+        };
+        utterance.onend = doneBrowser;
+        utterance.onerror = doneBrowser;
+        window.speechSynthesis.speak(utterance);
+      };
+
+      const playNextAudio = () => {
+        if (mySpeechToken !== speechTokenRef.current || isPlayingQueueRef.current) {
+          return;
+        }
+        const nextItem = audioQueueRef.current.shift();
+        if (!nextItem) return;
+
+        isPlayingQueueRef.current = true;
+        const { audio: itemAudio, runFallback } = nextItem;
+
+        if (!itemAudio) {
+          runFallback();
+          return;
+        }
+
+        activeAudioRef.current = itemAudio;
+        let settled = false;
+        const completeAudio = () => {
+          if (settled) return;
+          settled = true;
+          if (activeAudioRef.current === itemAudio) {
+            activeAudioRef.current = null;
+          }
+          isPlayingQueueRef.current = false;
+          if (mySpeechToken === speechTokenRef.current) {
+            nextItem.onComplete();
+            playNextAudio();
+          }
+        };
+
+        const handleAudioError = () => {
+          if (settled) return;
+          settled = true;
+          if (activeAudioRef.current === itemAudio) {
+            activeAudioRef.current = null;
+          }
+          runFallback();
+        };
+
+        itemAudio.onended = completeAudio;
+        itemAudio.onerror = handleAudioError;
+        itemAudio.play().catch(handleAudioError);
+      };
+
+      audioQueueRef.current.push({
+        audio: preloadedAudio,
+        runFallback: playFallbackBrowser,
+        onComplete: finishChunk,
+      });
+      playNextAudio();
+      return true;
+    },
+    [finalizeSpeechState, startRecognitionCycle, stopSpeechOutput]
+  );
+
+  const speakResponse = useCallback(
+    (text, detectedLanguage, messageId = null, options = {}) => {
+      speechStreamActiveRef.current = false;
+      const started = speakChunk(text, detectedLanguage, messageId, {
+        appendQueue: false,
+        force: Boolean(options?.force),
+      });
+      if (!started) {
         if (callActiveRef.current) {
           setCallState(isMutedRef.current ? "muted" : "listening");
           if (!isMutedRef.current) startRecognitionCycle();
         } else {
           setCallState("idle");
         }
-        return;
       }
-
-      stopSpeechOutput();
-
-      // Keep STT monitoring active during TTS playback for instant voice interruption
-      if (callActiveRef.current && !isMutedRef.current && !recognitionRef.current) {
-        startRecognitionCycle();
-      }
-
-      const utterance = new window.SpeechSynthesisUtterance(text);
-      const voices = window.speechSynthesis.getVoices() || [];
-      configureUtteranceVoice(utterance, {
-        detectedLanguage,
-        voiceSettings: settings,
-        availableVoices: voices,
-      });
-
-      const mySpeechToken = ++speechTokenRef.current;
-      currentSpokenTextRef.current = text;
-      currentSpokenMessageIdRef.current = messageId;
-      speechStartedAtRef.current = Date.now();
-      isSpeakingRef.current = true;
-      setCallState("speaking");
-
-      const finishSpeaking = () => {
-        if (mySpeechToken !== speechTokenRef.current) {
-          return;
-        }
-        isSpeakingRef.current = false;
-        lastSpeechEndedAtRef.current = Date.now();
-        currentSpokenMessageIdRef.current = null;
-
-        if (callActiveRef.current) {
-          if (isMutedRef.current) {
-            setCallState("muted");
-          } else {
-            setCallState("listening");
-            if (!recognitionRef.current) {
-              startRecognitionCycle();
-            }
-          }
-        } else {
-          setCallState("idle");
-        }
-      };
-
-      utterance.onend = finishSpeaking;
-      utterance.onerror = finishSpeaking;
-
-      window.speechSynthesis.speak(utterance);
     },
-    [startRecognitionCycle, stopSpeechOutput]
+    [speakChunk, startRecognitionCycle]
   );
 
   const handleTurnSubmit = useCallback(
@@ -563,9 +694,14 @@ export default function LiveConversationsPage({
         });
       }
 
-      const detectedInputLang = detectTranscriptLanguage(cleaned);
-      // Detect language from the actual user message instead of overriding with browser UI locale
-      const targetLanguage = "auto";
+      const explicitLang =
+        overrideLang && overrideLang !== "auto"
+          ? overrideLang
+          : selectedLangRef.current && selectedLangRef.current !== "auto"
+          ? selectedLangRef.current
+          : null;
+      const detectedInputLang = explicitLang || detectTranscriptLanguage(cleaned);
+      const targetLanguage = explicitLang || "auto";
       setErrorMessage(null);
       setLastFailedPayload(null);
 
@@ -595,30 +731,87 @@ export default function LiveConversationsPage({
       setIsSending(true);
       setCallState("thinking");
 
+      const aiMsgId = `ai-${Date.now()}`;
+      let streamMsgCreated = false;
+      let spokenUpTo = 0;
+      let spokenCount = 0;
+      let streamSentencePrefix = false;
+
       try {
-        const result = await sendChatMessage({
+        const result = await sendChatMessageStream({
           customerMessage: cleaned,
           language: targetLanguage,
           signal: controller.signal,
+          onDelta: (_delta, accumulated) => {
+            if (myRequestToken !== requestTokenRef.current) return;
+            const liveLang = detectTranscriptLanguage(accumulated);
+
+            if (!streamMsgCreated) {
+              streamMsgCreated = true;
+              speechStreamActiveRef.current = true;
+              streamSentencePrefix = true;
+              onAppendMessages({
+                id: aiMsgId,
+                sender: "ai",
+                text: accumulated,
+                detectedLanguage: liveLang,
+                latencyMs: null,
+                timestamp: formatTimestamp(new Date()),
+              });
+            } else {
+              onUpdateMessage?.(aiMsgId, {
+                text: accumulated,
+                detectedLanguage: liveLang,
+              });
+            }
+
+            // Speak complete clauses immediately as tokens arrive during a call
+            while (true) {
+              const slice = accumulated.slice(spokenUpTo);
+              const match = slice.match(/^([\s\S]*?[.?!।\n])(?:\s+|$)/);
+              if (!match) break;
+              const sentence = match[1].trim();
+              if (sentence.length < 10 && spokenUpTo + match[0].length < accumulated.length) {
+                break;
+              }
+              if (sentence.length >= 10) {
+                spokenUpTo += match[0].length;
+                const queued = speakChunk(sentence, detectTranscriptLanguage(sentence), aiMsgId, {
+                  appendQueue: spokenCount > 0,
+                });
+                if (queued) spokenCount += 1;
+              } else {
+                break;
+              }
+            }
+          },
         });
 
         if (myRequestToken !== requestTokenRef.current) {
           return;
         }
 
+        speechStreamActiveRef.current = false;
         activeAbortControllerRef.current = null;
         isSendingRef.current = false;
         setIsSending(false);
 
-        const aiMsgId = `ai-${Date.now()}`;
-        onAppendMessages({
-          id: aiMsgId,
-          sender: "ai",
-          text: result.ai_response,
-          detectedLanguage: result.detected_language,
-          latencyMs: result.latencyMs,
-          timestamp: formatTimestamp(new Date()),
-        });
+        if (streamMsgCreated) {
+          onUpdateMessage?.(aiMsgId, {
+            text: result.ai_response,
+            detectedLanguage: result.detected_language,
+            latencyMs: result.latencyMs,
+          });
+        } else {
+          onAppendMessages({
+            id: aiMsgId,
+            sender: "ai",
+            text: result.ai_response,
+            detectedLanguage: result.detected_language,
+            latencyMs: result.latencyMs,
+            timestamp: formatTimestamp(new Date()),
+          });
+        }
 
         onRecordLiveTranscript?.({
           customerMessage: cleaned,
@@ -628,8 +821,18 @@ export default function LiveConversationsPage({
           mode: inputMode,
         });
 
-        speakResponse(result.ai_response, result.detected_language, aiMsgId);
+        if (!streamSentencePrefix || spokenCount === 0) {
+          speakResponse(result.ai_response, result.detected_language, aiMsgId);
+        } else {
+          const tail = result.ai_response.slice(spokenUpTo).trim();
+          if (tail) {
+            speakChunk(tail, result.detected_language, aiMsgId, { appendQueue: true });
+          } else if (speechPendingCountRef.current === 0) {
+            finalizeSpeechState();
+          }
+        }
       } catch (err) {
+        speechStreamActiveRef.current = false;
         if (err?.cancelled || err?.name === "AbortError" || myRequestToken !== requestTokenRef.current) {
           return;
         }
@@ -656,10 +859,13 @@ export default function LiveConversationsPage({
     },
     [
       draftInput,
+      finalizeSpeechState,
       interruptCurrentResponse,
       onAppendMessages,
       onDraftChange,
       onRecordLiveTranscript,
+      onUpdateMessage,
+      speakChunk,
       speakResponse,
     ]
   );
@@ -1010,10 +1216,10 @@ export default function LiveConversationsPage({
 
                     {!isUser && (
                       <div className="flex items-center gap-1.5">
-                        {ttsSupported && (
+                        {(ttsSupported || typeof Audio !== "undefined") && (
                           <button
                             type="button"
-                            onClick={() => speakResponse(msg.text, msg.detectedLanguage, msg.id)}
+                            onClick={() => speakResponse(msg.text, msg.detectedLanguage, msg.id, { force: true })}
                             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-slate-400 opacity-0 transition-opacity hover:bg-slate-800 hover:text-cyan-300 group-hover:opacity-100"
                             title="Play AI response aloud"
                           >

@@ -213,6 +213,11 @@ const TANGLISH_CUE_WORDS = new Set([
   "varla", "pathi", "pathina", "pannanga", "niruvanam", "sevai", "sevaigal",
   "mugavari", "velai", "thittam", "evlo", "evvalavu", "ethana", "nanba", "vaanga",
   "ponga", "thaan", "dhaan", "innum", "ippo", "appo", "apram", "thevai",
+  "matrum", "illana", "ungaluku", "kooda", "aachu", "pannirukanga",
+  "mudichirukkom", "pannikalam", "pottudunga", "irukke", "vishayam",
+  "thayangaama", "ellame", "therinjukanum", "pannirukkom", "solliren",
+  "kekkanuma", "kekkuringala", "pannittu", "panlaam", "irukkom",
+  "kudukkuraanga", "tharom", "paathukalam", "kelvi", "kelunga", "varradhukku",
 ]);
 
 const NEUTRAL_DOMAIN_WORDS = new Set([
@@ -231,6 +236,42 @@ const TANGLISH_PHRASE_PATTERNS = [
   /\b(?!(?:a|de|o)-la\b)[a-z]{3,}-(?:la|ku|oda|nu|kitta)\b/i,
 ];
 
+const HINDI_CUE_WORDS = new Set([
+  "namaste", "namaskar", "aap", "aapka", "aapki", "aapke", "apka", "apki",
+  "apna", "apni", "tumhara", "tumhari", "hamara", "hamari", "hamare",
+  "humara", "humari", "mera", "meri", "mere", "tera", "teri",
+  "kya", "kaun", "kahan", "kaha", "kahaan", "kidhar", "kaise", "kaisa",
+  "kaisi", "kab", "kyu", "kyon", "kyunki", "kitna", "kitne", "kitni",
+  "kisko", "kiske", "hai", "hain", "hoon", "nahi", "nahin", "haan",
+  "batao", "bataiye", "bataye", "bataen", "naam", "karo", "kijiye",
+  "karein", "karna", "karke", "chahiye", "milega", "milti", "milta",
+  "sakta", "sakti", "sakte", "samjhao", "samjhaiye", "iska", "iski",
+  "iske", "unka", "unki", "unke", "yahan", "wahan", "seva", "sevayein",
+  "sevaen", "suvidha", "jankari", "jaankari", "sampark", "pata",
+  "karyalaya", "mukhyalay", "naukri", "bharti", "vetan", "shukriya",
+  "dhanyavaad", "dhanyawad", "alvida", "madad", "sahayata", "dijiye",
+  "boliye", "sunao", "baare", "mein", "aur", "bhi", "pehle", "abhi",
+  "bahut", "accha", "achha", "theek", "bilkul", "zaroor",
+]);
+
+const HINDI_PHRASE_PATTERNS = [
+  /\b(?:aap|aapka|tum|mera|company|office|inet|i-net|iska|unka)\s+(?:ka|ki|ke|ko|se|mein|par|baare)\b/i,
+  /\b(?:kya|kaun|kaha|kahan|kidhar|kaise|kitna)\s+(?:hai|hain|ho)\b/i,
+  /\bna+m+\s+kya+h?\b/i,
+  /\ba+p+\s+ka+\b/i,
+];
+
+function matchesCueSet(word, cueSet) {
+  if (cueSet.has(word)) return true;
+  const two = word.replace(/([a-z])\1{2,}/g, "$1$1");
+  const one = word.replace(/([a-z])\1+$/g, "$1");
+  const collapsed = word.replace(/([a-z])\1{2,}/g, "$1");
+  return cueSet.has(two) || cueSet.has(one) || cueSet.has(collapsed);
+}
+
+const EXPLICIT_LANGUAGE_SWITCH_PATTERN =
+  /(?:^|\b)(?:speak|talk|reply|answer|chat|write)\s+(?:with\s+me\s+|to\s+me\s+)?in\s+(hindi|tamil|tanglish|english)\b|(?:^|\b)(hindi|tamil|tanglish)\s+(?:mein|me)\s+(?:baat|bolo|batao|reply)\b|(?:^|\b)(hindi|tamil)\s+(?:aati\s+hai|aata\s+hai|pesu|pesunga|pesuviya)\b|हिंदी\s+में\s+(?:बात|बोलो|बताओ)|தமிழில்\s+(?:பேசு|சொல்லு)/i;
+
 /**
  * Detect dominant language ('tamil', 'hindi', 'tanglish', or 'english') directly
  * from the actual transcribed or typed user message rather than UI locale defaults.
@@ -239,16 +280,32 @@ export function detectTranscriptLanguage(text = "") {
   const input = String(text || "").trim();
   if (!input) return "english";
 
+  const explicitReq = input.match(EXPLICIT_LANGUAGE_SWITCH_PATTERN);
+  if (explicitReq) {
+    const matched = explicitReq.slice(1).find(Boolean);
+    if (matched) return matched.toLowerCase();
+    if (input.includes("हिंदी")) return "hindi";
+    if (input.includes("தமிழ்")) return "tamil";
+  }
+
   const tamilWords = input.match(/[\u0B80-\u0BFF]+/g) || [];
   const hindiWords = input.match(/[\u0900-\u097F]+/g) || [];
   const latinWords = (input.match(/[a-zA-Z]+/g) || []).map((w) => w.toLowerCase());
 
   const tanglishHits =
-    latinWords.filter((w) => TANGLISH_CUE_WORDS.has(w)).length +
+    latinWords.filter((w) => matchesCueSet(w, TANGLISH_CUE_WORDS)).length +
     TANGLISH_PHRASE_PATTERNS.filter((re) => re.test(input)).length;
 
+  const hindiLatinHits =
+    latinWords.filter((w) => matchesCueSet(w, HINDI_CUE_WORDS)).length +
+    HINDI_PHRASE_PATTERNS.filter((re) => re.test(input)).length;
+
   const englishProseHits = latinWords.filter(
-    (w) => w.length > 1 && !TANGLISH_CUE_WORDS.has(w) && !NEUTRAL_DOMAIN_WORDS.has(w)
+    (w) =>
+      w.length > 1 &&
+      !matchesCueSet(w, TANGLISH_CUE_WORDS) &&
+      !matchesCueSet(w, HINDI_CUE_WORDS) &&
+      !NEUTRAL_DOMAIN_WORDS.has(w)
   ).length;
 
   const taCount = tamilWords.length;
@@ -264,6 +321,10 @@ export function detectTranscriptLanguage(text = "") {
     if ((hiCount === 1 && englishProseHits >= 4) || (englishProseHits >= hiCount * 4 && englishProseHits >= 6)) {
       return "english";
     }
+    return "hindi";
+  }
+
+  if (hindiLatinHits > tanglishHits && (hindiLatinHits >= 2 || (hindiLatinHits === 1 && englishProseHits <= 4))) {
     return "hindi";
   }
 

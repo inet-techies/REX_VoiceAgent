@@ -14,17 +14,22 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+import inspect
+import json
 import logging
 import os
 from pathlib import Path
+import queue
 import secrets
+import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
-import anyio
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -172,15 +177,28 @@ class _ModelRuntimeState:
 
 
 runtime = _ModelRuntimeState()
+_LLAMA_EXECUTOR: Optional[ThreadPoolExecutor] = None
+
+
+def _get_llama_executor() -> ThreadPoolExecutor:
+    global _LLAMA_EXECUTOR
+    if _LLAMA_EXECUTOR is None:
+        _LLAMA_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="llama-engine")
+    return _LLAMA_EXECUTOR
 
 
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
-    await anyio.to_thread.run_sync(runtime.load)
+    global _LLAMA_EXECUTOR
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(_get_llama_executor(), runtime.load)
     try:
         yield
     finally:
         runtime.unload()
+        if _LLAMA_EXECUTOR is not None:
+            _LLAMA_EXECUTOR.shutdown(wait=False)
+            _LLAMA_EXECUTOR = None
 
 
 app = FastAPI(
@@ -214,13 +232,14 @@ class ChatMessageInput(BaseModel):
 class OpenAIChatRequest(BaseModel):
     model: Optional[str] = None
     messages: List[ChatMessageInput] = Field(..., min_length=1)
-    max_tokens: int = Field(default=120, ge=1, le=1024)
+    max_tokens: int = Field(default=60, ge=1, le=1024)
     temperature: float = Field(default=0.1, ge=0.0, le=2.0)
+    stream: bool = False
 
 
 class SimpleChatRequest(BaseModel):
     message: str = Field(..., min_length=1)
-    max_new_tokens: int = Field(default=120, ge=1, le=1024)
+    max_new_tokens: int = Field(default=60, ge=1, le=1024)
     temperature: float = Field(default=0.1, ge=0.0, le=2.0)
 
 
@@ -229,37 +248,131 @@ class SimpleChatResponse(BaseModel):
     response_time: float
 
 
-def _run_chat_completion_sync(
+def _supports_kwarg(llm_obj: Any, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(llm_obj.create_chat_completion)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    return kwarg_name in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _max_generation_seconds() -> float:
+    return float(_read_int_env("AI_MAX_GENERATION_SECONDS", 60, minimum=10))
+
+
+def _stream_or_collect_sync(
     messages: List[Dict[str, str]],
     max_tokens: int,
     temperature: float,
+    cancel_event: threading.Event,
+    token_queue: Optional["queue.Queue[Optional[Dict[str, Any]]]"] = None,
 ) -> Dict[str, Any]:
     if runtime.llm is None:
         raise RuntimeError(runtime.load_error or "Model is not loaded.")
 
     started = time.perf_counter()
-    completion = runtime.llm.create_chat_completion(
+    deadline = started + _max_generation_seconds()
+
+    extra_kwargs: Dict[str, Any] = {}
+    if _supports_kwarg(runtime.llm, "repeat_penalty"):
+        extra_kwargs["repeat_penalty"] = 1.18
+
+    if not _supports_kwarg(runtime.llm, "stream"):
+        completion = runtime.llm.create_chat_completion(
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            **extra_kwargs,
+        )
+        elapsed = time.perf_counter() - started
+        choices = completion.get("choices", []) if isinstance(completion, dict) else []
+        content = ""
+        finish_reason = "stop"
+        if choices and isinstance(choices[0], dict):
+            content = (choices[0].get("message", {}).get("content") or "").strip()
+            finish_reason = choices[0].get("finish_reason", "stop")
+        if token_queue is not None:
+            if content:
+                token_queue.put({"delta": content})
+            token_queue.put({"done": True, "finish_reason": finish_reason, "elapsed": elapsed})
+        usage = completion.get("usage", {}) if isinstance(completion, dict) else {}
+        completion_tokens = usage.get("completion_tokens", 0)
+        prompt_tokens = usage.get("prompt_tokens", 0)
+        tps = (completion_tokens / elapsed) if elapsed > 0 and completion_tokens else 0.0
+        logger.info(
+            "AI generation | model=%s | prompt_tokens=%s | completion_tokens=%s | time=%.2fs (%.2f tok/s)",
+            runtime.model_name,
+            prompt_tokens,
+            completion_tokens,
+            elapsed,
+            tps,
+        )
+        return {"content": content, "finish_reason": finish_reason, "usage": usage, "generation_time": round(elapsed, 3)}
+
+    chunks: List[str] = []
+    finish_reason = "stop"
+    token_count = 0
+    usage: Dict[str, Any] = {}
+    aborted = False
+
+    iterator: Iterator[Dict[str, Any]] = runtime.llm.create_chat_completion(
         messages=messages,
         max_tokens=max_tokens,
         temperature=temperature,
+        stream=True,
+        **extra_kwargs,
     )
-    elapsed = time.perf_counter() - started
-    usage = completion.get("usage", {}) if isinstance(completion, dict) else {}
-    completion_tokens = usage.get("completion_tokens", 0)
-    prompt_tokens = usage.get("prompt_tokens", 0)
-    tps = (completion_tokens / elapsed) if elapsed > 0 and completion_tokens else 0.0
+    for part in iterator:
+        if cancel_event.is_set():
+            aborted = True
+            finish_reason = "cancelled"
+            break
+        if time.perf_counter() > deadline:
+            aborted = True
+            finish_reason = "timeout"
+            break
+        if isinstance(part, dict) and isinstance(part.get("usage"), dict):
+            usage = part["usage"]
+        part_choices = part.get("choices", []) if isinstance(part, dict) else []
+        if not part_choices or not isinstance(part_choices[0], dict):
+            continue
+        delta_obj = part_choices[0].get("delta") or {}
+        piece = delta_obj.get("content") or ""
+        if piece:
+            chunks.append(piece)
+            token_count += 1
+            if token_queue is not None:
+                token_queue.put({"delta": piece})
+        if part_choices[0].get("finish_reason"):
+            finish_reason = part_choices[0]["finish_reason"]
 
+    elapsed = time.perf_counter() - started
+    content = "".join(chunks).strip()
+    if "completion_tokens" not in usage:
+        usage = {
+            "prompt_tokens": usage.get("prompt_tokens", 0),
+            "completion_tokens": token_count,
+        }
+    tps = (token_count / elapsed) if elapsed > 0 and token_count else 0.0
     logger.info(
-        "AI generation | model=%s | prompt_tokens=%s | completion_tokens=%s | time=%.2fs (%.2f tok/s)",
+        "AI generation | model=%s | completion_tokens=%s | aborted=%s | time=%.2fs (%.2f tok/s)",
         runtime.model_name,
-        prompt_tokens,
-        completion_tokens,
+        token_count,
+        aborted,
         elapsed,
         tps,
     )
+    if token_queue is not None:
+        token_queue.put({"done": True, "finish_reason": finish_reason, "elapsed": elapsed})
     return {
-        "completion": completion,
+        "content": content,
+        "finish_reason": finish_reason,
+        "usage": usage,
         "generation_time": round(elapsed, 3),
+        "aborted": aborted,
     }
 
 
@@ -278,13 +391,70 @@ def health() -> Dict[str, Any]:
     }
 
 
+async def _run_with_disconnect_guard(
+    request: Request,
+    messages: List[Dict[str, str]],
+    max_tokens: int,
+    temperature: float,
+) -> Dict[str, Any]:
+    cancel_event = threading.Event()
+    while runtime.inference_lock.locked():
+        if await request.is_disconnected():
+            raise HTTPException(status_code=499, detail="Request cancelled by client.")
+        await asyncio.sleep(0.1)
+
+    async with runtime.inference_lock:
+        if await request.is_disconnected():
+            raise HTTPException(status_code=499, detail="Request cancelled by client.")
+
+        async def _watch() -> None:
+            while not cancel_event.is_set():
+                if await request.is_disconnected():
+                    cancel_event.set()
+                    return
+                await asyncio.sleep(0.15)
+
+        watcher = asyncio.create_task(_watch())
+        try:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(
+                _get_llama_executor(),
+                _stream_or_collect_sync,
+                messages,
+                max_tokens,
+                temperature,
+                cancel_event,
+                None,
+            )
+        finally:
+            cancel_event.set()
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+
+
+def _stream_worker(
+    messages: List[Dict[str, str]],
+    max_tokens: int,
+    temperature: float,
+    cancel_event: threading.Event,
+    token_queue: "queue.Queue[Dict[str, Any]]",
+) -> None:
+    try:
+        _stream_or_collect_sync(messages, max_tokens, temperature, cancel_event, token_queue)
+    except Exception as exc:
+        token_queue.put({"error": f"{type(exc).__name__}: {exc}"})
+
+
 @app.post("/v1/chat/completions")
 async def openai_chat_completions(
     payload: OpenAIChatRequest,
     request: Request,
     authenticated: bool = Depends(verify_optional_token),
-) -> Dict[str, Any]:
-    _ = (authenticated, request)
+) -> Any:
+    _ = authenticated
     if runtime.llm is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -299,36 +469,114 @@ async def openai_chat_completions(
     if not formatted_messages:
         raise HTTPException(status_code=400, detail="messages must contain non-empty content.")
 
-    async with runtime.inference_lock:
-        result = await anyio.to_thread.run_sync(
-            _run_chat_completion_sync,
-            formatted_messages,
-            payload.max_tokens,
-            payload.temperature,
-        )
+    if payload.stream:
+        async def sse_events():
+            cancel_event = threading.Event()
+            token_q: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+            completion_id = f"chatcmpl-{int(time.time())}"
+            created_ts = int(time.time())
 
-    completion = result["completion"]
-    choices = completion.get("choices", [])
-    content = ""
-    if choices and isinstance(choices[0], dict):
-        content = (choices[0].get("message", {}).get("content") or "").strip()
+            while runtime.inference_lock.locked():
+                if await request.is_disconnected():
+                    return
+                await asyncio.sleep(0.1)
 
+            async with runtime.inference_lock:
+                if await request.is_disconnected():
+                    return
+
+                loop = asyncio.get_running_loop()
+                worker = loop.run_in_executor(
+                    _get_llama_executor(),
+                    _stream_worker,
+                    formatted_messages,
+                    payload.max_tokens,
+                    payload.temperature,
+                    cancel_event,
+                    token_q,
+                )
+                try:
+                    while True:
+                        if await request.is_disconnected():
+                            cancel_event.set()
+                            break
+                        drained = False
+                        while True:
+                            try:
+                                item = token_q.get_nowait()
+                            except queue.Empty:
+                                break
+                            drained = True
+                            if "delta" in item:
+                                chunk = {
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created_ts,
+                                    "model": runtime.model_name,
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": {"content": item["delta"]},
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                                yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                            elif item.get("done") or "error" in item:
+                                final_chunk = {
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created_ts,
+                                    "model": runtime.model_name,
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": {},
+                                            "finish_reason": item.get("finish_reason", "stop"),
+                                        }
+                                    ],
+                                }
+                                yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n"
+                                yield "data: [DONE]\n\n"
+                                return
+                        if worker.done() and token_q.empty():
+                            yield "data: [DONE]\n\n"
+                            return
+                        if not drained:
+                            await asyncio.sleep(0.03)
+                finally:
+                    cancel_event.set()
+                    try:
+                        await worker
+                    except Exception:
+                        pass
+
+        return StreamingResponse(sse_events(), media_type="text/event-stream")
+
+    result = await _run_with_disconnect_guard(
+        request=request,
+        messages=formatted_messages,
+        max_tokens=payload.max_tokens,
+        temperature=payload.temperature,
+    )
+
+    content = result.get("content", "")
     if not content:
         raise HTTPException(status_code=502, detail="Local model returned an empty response.")
 
     return {
-        "id": completion.get("id", f"chatcmpl-{int(time.time())}"),
+        "id": f"chatcmpl-{int(time.time())}",
         "object": "chat.completion",
-        "created": completion.get("created", int(time.time())),
+        "created": int(time.time()),
         "model": runtime.model_name,
         "choices": [
             {
                 "index": 0,
                 "message": {"role": "assistant", "content": content},
-                "finish_reason": choices[0].get("finish_reason", "stop"),
+                "finish_reason": result.get("finish_reason", "stop"),
             }
         ],
-        "usage": completion.get("usage", {}),
+        "usage": result.get("usage", {}),
         "generation_time": result["generation_time"],
     }
 
@@ -336,6 +584,7 @@ async def openai_chat_completions(
 @app.post("/chat", response_model=SimpleChatResponse)
 async def simple_chat(
     payload: SimpleChatRequest,
+    request: Request,
     authenticated: bool = Depends(verify_optional_token),
 ) -> SimpleChatResponse:
     _ = authenticated
@@ -347,19 +596,14 @@ async def simple_chat(
     if not payload.message.strip():
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
-    async with runtime.inference_lock:
-        result = await anyio.to_thread.run_sync(
-            _run_chat_completion_sync,
-            [{"role": "user", "content": payload.message.strip()}],
-            payload.max_new_tokens,
-            payload.temperature,
-        )
+    result = await _run_with_disconnect_guard(
+        request=request,
+        messages=[{"role": "user", "content": payload.message.strip()}],
+        max_tokens=payload.max_new_tokens,
+        temperature=payload.temperature,
+    )
 
-    choices = result["completion"].get("choices", [])
-    content = ""
-    if choices and isinstance(choices[0], dict):
-        content = (choices[0].get("message", {}).get("content") or "").strip()
-
+    content = result.get("content", "")
     if not content:
         raise HTTPException(status_code=502, detail="Local model returned an empty response.")
 

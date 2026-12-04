@@ -14,11 +14,12 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import json
 import logging
 import os
 from pathlib import Path
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from dotenv import dotenv_values
@@ -800,3 +801,129 @@ async def call_chat_provider(
         elapsed,
     )
     return reply_text, elapsed
+
+
+async def stream_chat_provider(
+    messages: List[Dict[str, str]],
+    user_query: str,
+    target_language: str,
+    settings: Optional[ProviderSettings] = None,
+) -> AsyncIterator[Tuple[str, Optional[float]]]:
+    """
+    Yield `(delta_text, None)` chunks while streaming upstream tokens, and a final
+    `("", elapsed_s)` sentinel at completion. Falls back to single-shot `call_chat_provider`
+    when the active adapter uses a non-streaming endpoint.
+    """
+    cfg = settings or get_provider_settings()
+    adapter = get_active_adapter(cfg.provider)
+
+    if adapter.name == "mock":
+        t0 = time.perf_counter()
+        reply = generate_mock_reply(user_query, target_language)
+        yield reply, None
+        yield "", time.perf_counter() - t0
+        return
+
+    supports_sse = cfg.api_format == "openai" or adapter.name == "ollama"
+    if not supports_sse:
+        reply, elapsed = await call_chat_provider(
+            messages=messages,
+            user_query=user_query,
+            target_language=target_language,
+            settings=cfg,
+        )
+        yield reply, None
+        yield "", elapsed
+        return
+
+    endpoint, payload = adapter.build_request(cfg, messages)
+    payload["stream"] = True
+    headers = adapter.build_headers(cfg)
+    host_display = urlparse(endpoint).netloc or cfg.provider
+
+    logger.info(
+        "Streaming request | adapter=%s | format=%s | host=%s | model=%s | language=%s | timeout=%.1fs",
+        cfg.provider,
+        cfg.api_format,
+        host_display,
+        cfg.model,
+        target_language,
+        cfg.timeout_seconds,
+    )
+
+    started = time.perf_counter()
+    emitted_any = False
+    try:
+        async with create_async_client(cfg.timeout_seconds) as client:
+            async with client.stream("POST", endpoint, json=payload, headers=headers) as response:
+                if response.status_code >= 400:
+                    adapter.raise_for_http_status(response.status_code, cfg)
+
+                async for raw_line in response.aiter_lines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    if adapter.name == "ollama":
+                        try:
+                            obj = json.loads(line)
+                        except ValueError:
+                            continue
+                        piece = ((obj.get("message") or {}).get("content")) or ""
+                        if piece:
+                            emitted_any = True
+                            yield piece, None
+                        if obj.get("done"):
+                            break
+                        continue
+
+                    if line.startswith("data:"):
+                        data_str = line[5:].strip()
+                    else:
+                        data_str = line
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data_str)
+                    except ValueError:
+                        continue
+                    choices = obj.get("choices") or []
+                    if choices and isinstance(choices[0], dict):
+                        delta = choices[0].get("delta") or {}
+                        piece = delta.get("content")
+                        if piece is None and isinstance(choices[0].get("message"), dict):
+                            piece = choices[0]["message"].get("content")
+                        if piece:
+                            emitted_any = True
+                            yield piece, None
+    except httpx.TimeoutException as exc:
+        logger.warning(
+            "AI adapter stream timeout after %.1fs | adapter=%s | host=%s",
+            cfg.timeout_seconds,
+            cfg.provider,
+            host_display,
+        )
+        raise ProviderTimeoutError(
+            f"AI inference timed out after {int(cfg.timeout_seconds)}s."
+        ) from exc
+    except httpx.HTTPError as exc:
+        logger.error(
+            "Network error streaming AI adapter=%s (%s) host=%s",
+            cfg.provider,
+            type(exc).__name__,
+            host_display,
+        )
+        raise ProviderUnavailableError(
+            f"Unable to reach {cfg.display_name or cfg.provider} at {host_display}."
+        ) from exc
+
+    if not emitted_any:
+        raise ProviderUnavailableError(f"{cfg.display_name or cfg.provider} returned an empty response.")
+
+    elapsed = time.perf_counter() - started
+    logger.info(
+        "Stream completed | adapter=%s | model=%s | elapsed=%.3fs",
+        cfg.provider,
+        cfg.model,
+        elapsed,
+    )
+    yield "", elapsed

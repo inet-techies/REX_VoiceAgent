@@ -244,3 +244,201 @@ export async function sendChatMessage({
   };
 }
 
+/**
+ * Calls POST /chat/stream (NDJSON) so the UI renders tokens and starts
+ * voice playback as soon as the first sentence arrives, falling back to
+ * POST /chat automatically if streaming is unavailable.
+ */
+export async function sendChatMessageStream({
+  customerMessage,
+  language = "auto",
+  customBaseUrl,
+  signal,
+  onDelta,
+}) {
+  const displayBaseUrl = (customBaseUrl || getSavedBackendUrl()).replace(/\/+$/, "");
+  const url = buildEndpointUrl(displayBaseUrl, "/chat/stream");
+  const startedAt = performance.now();
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      externalSignalAdd(signal, onExternalAbort);
+    }
+  }
+
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 190000);
+
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        customer_message: customerMessage,
+        ...(language && language !== "auto" ? { language } : {}),
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    globalThis.clearTimeout(timer);
+    signal?.removeEventListener("abort", onExternalAbort);
+    if (err?.name === "AbortError") {
+      if (!timedOut || signal?.aborted) {
+        const cancelError = new Error("Request cancelled by interruption.");
+        cancelError.name = "AbortError";
+        cancelError.cancelled = true;
+        throw cancelError;
+      }
+      throw new Error("The AI response timed out after 190 seconds. Please try again.");
+    }
+    throw new Error(
+      `Cannot connect to backend at ${displayBaseUrl}. Verify FastAPI is running on port 8001.`
+    );
+  }
+
+  if (response.status === 404 || response.status === 405) {
+    globalThis.clearTimeout(timer);
+    signal?.removeEventListener("abort", onExternalAbort);
+    return sendChatMessage({ customerMessage, language, customBaseUrl, signal });
+  }
+
+  if (!response.ok) {
+    globalThis.clearTimeout(timer);
+    signal?.removeEventListener("abort", onExternalAbort);
+    const data = await response.json().catch(() => null);
+    throw new Error(parseErrorPayload(data, response.status, displayBaseUrl));
+  }
+
+  if (!response.body) {
+    globalThis.clearTimeout(timer);
+    signal?.removeEventListener("abort", onExternalAbort);
+    return sendChatMessage({ customerMessage, language, customBaseUrl, signal });
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let accumulated = "";
+  let donePayload = null;
+  let ttftMs = null;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        let evt;
+        try {
+          evt = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (evt.type === "delta" && typeof evt.text === "string" && evt.text) {
+          if (ttftMs === null) {
+            ttftMs = Math.round(performance.now() - startedAt);
+          }
+          accumulated += evt.text;
+          onDelta?.(evt.text, accumulated, ttftMs);
+        } else if (evt.type === "done") {
+          donePayload = evt;
+        } else if (evt.type === "error") {
+          throw new Error(evt.detail || "AI streaming request failed.");
+        }
+      }
+    }
+
+    if (buffer.trim()) {
+      try {
+        const evt = JSON.parse(buffer.trim());
+        if (evt.type === "done") {
+          donePayload = evt;
+        } else if (evt.type === "error") {
+          throw new Error(evt.detail || "AI streaming request failed.");
+        }
+      } catch (e) {
+        if (e instanceof Error && e.message !== "Unexpected end of JSON input") {
+          throw e;
+        }
+      }
+    }
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      if (!timedOut || signal?.aborted) {
+        const cancelError = new Error("Request cancelled by interruption.");
+        cancelError.name = "AbortError";
+        cancelError.cancelled = true;
+        throw cancelError;
+      }
+      throw new Error("The AI response timed out after 190 seconds. Please try again.");
+    }
+    throw err;
+  } finally {
+    globalThis.clearTimeout(timer);
+    signal?.removeEventListener("abort", onExternalAbort);
+  }
+
+  const latencyMs = Math.round(performance.now() - startedAt);
+  if (donePayload && typeof donePayload.ai_response === "string") {
+    return {
+      ai_response: donePayload.ai_response,
+      detected_language: donePayload.detected_language || "english",
+      success: true,
+      latencyMs,
+      ttftMs: ttftMs ?? latencyMs,
+    };
+  }
+  if (accumulated.trim()) {
+    return {
+      ai_response: accumulated.trim(),
+      detected_language: "english",
+      success: true,
+      latencyMs,
+      ttftMs: ttftMs ?? latencyMs,
+    };
+  }
+  throw new Error("Empty response returned by /chat/stream.");
+}
+
+function externalSignalAdd(signal, listener) {
+  signal.addEventListener("abort", listener, { once: true });
+}
+
+/**
+ * Builds the progressive neural TTS audio endpoint URL (/api/tts in Vite dev,
+ * direct backend /tts in static builds) so <audio> streams MP3 audio chunks immediately.
+ */
+export function buildTtsAudioUrl({
+  text,
+  language = "english",
+  voiceProfile = "female",
+  speechRate = 1.0,
+  customBaseUrl,
+} = {}) {
+  const cleaned = String(text || "").trim().slice(0, 1500);
+  if (!cleaned) return "";
+  const displayBaseUrl = (customBaseUrl || getSavedBackendUrl()).replace(/\/+$/, "");
+  const basePath = buildEndpointUrl(displayBaseUrl, "/tts");
+  const params = new URLSearchParams({
+    text: cleaned,
+    language: String(language || "english").toLowerCase(),
+    voice_profile: String(voiceProfile || "female").toLowerCase(),
+    speech_rate: String(Number(speechRate) || 1.0),
+  });
+  return `${basePath}?${params.toString()}`;
+}
+
+

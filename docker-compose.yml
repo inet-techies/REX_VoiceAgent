@@ -1,0 +1,81 @@
+name: rex-voice-uat
+
+services:
+  ai-service:
+    build:
+      context: .
+      dockerfile: docker/ai-service/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      AI_MODEL_DIR: /app/ai-service/models
+      AI_SERVICE_HOST: 0.0.0.0
+      AI_SERVICE_PORT: 8000
+    volumes:
+      - ./ai-service/models:/app/ai-service/models:ro
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    networks:
+      - rex-voice-uat-network
+
+  backend:
+    build:
+      context: .
+      dockerfile: docker/backend/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      BACKEND_HOST: 0.0.0.0
+      BACKEND_PORT: 8001
+      LOCAL_AI_URL: ${LOCAL_AI_URL:-http://ai-service:8000}
+      AI_BASE_URL: ${AI_BASE_URL:-http://ai-service:8000}
+      KB_PATH: /app/backend/knowledge_base/inet_knowledge.md
+    volumes:
+      - ./backend/knowledge_base:/app/backend/knowledge_base:ro
+    expose:
+      - "8001"
+    depends_on:
+      ai-service:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - rex-voice-uat-network
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend/Dockerfile
+      args:
+        VITE_BACKEND_URL: /api
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-3104}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - rex-voice-uat-network
+
+networks:
+  rex-voice-uat-network:
+    name: rex-voice-uat-network
+    driver: bridge
+

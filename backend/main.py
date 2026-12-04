@@ -10,16 +10,17 @@ Routes:
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import json
 import logging
 import os
 from pathlib import Path
 from typing import Any, List, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 try:
@@ -38,8 +39,15 @@ try:
         get_ai_mode,
         is_ai_configured,
         normalize_language,
+        stream_ai_response,
     )
     from backend.knowledge_base import kb_retriever
+    from backend.tts import (
+        MAX_TTS_TEXT_LENGTH,
+        TTSError,
+        normalize_voice_profile,
+        synthesize_tts_stream,
+    )
 except ImportError:
     from ai_engine import (
         MAX_MESSAGE_LENGTH,
@@ -56,8 +64,15 @@ except ImportError:
         get_ai_mode,
         is_ai_configured,
         normalize_language,
+        stream_ai_response,
     )
     from knowledge_base import kb_retriever
+    from tts import (
+        MAX_TTS_TEXT_LENGTH,
+        TTSError,
+        normalize_voice_profile,
+        synthesize_tts_stream,
+    )
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(dotenv_path=ROOT_DIR / ".env", override=False)
@@ -148,6 +163,26 @@ class ChatResponse(BaseModel):
     ai_response: str
     detected_language: str
     success: bool
+
+
+class TTSRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=MAX_TTS_TEXT_LENGTH)
+    language: Optional[str] = Field(default="english")
+    voice_profile: Optional[str] = Field(default="female")
+    speech_rate: float = Field(default=1.0, ge=0.7, le=1.5)
+
+    @field_validator("text")
+    @classmethod
+    def check_tts_text_not_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("text cannot be empty or whitespace only.")
+        return cleaned
+
+    @field_validator("voice_profile")
+    @classmethod
+    def check_voice_profile(cls, value: Optional[str]) -> str:
+        return normalize_voice_profile(value)
 
 
 class ErrorResponse(BaseModel):
@@ -304,6 +339,106 @@ async def chat(request: ChatRequest) -> ChatResponse:
         detected_language=str(result["detected_language"]),
         success=bool(result["success"]),
     )
+
+
+@app.post("/chat/stream", tags=["Chat"])
+async def chat_stream(payload: ChatRequest, request: Request) -> StreamingResponse:
+    logger.info(
+        "Processing /chat/stream request (language_hint=%s, message_length=%d)",
+        payload.language or "auto",
+        len(payload.customer_message),
+    )
+
+    async def ndjson_generator():
+        try:
+            async for event in stream_ai_response(
+                customer_message=payload.customer_message,
+                language=payload.language,
+            ):
+                if await request.is_disconnected():
+                    break
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+        except AIEngineError as exc:
+            yield json.dumps({"type": "error", "detail": str(exc)}, ensure_ascii=False) + "\n"
+        except Exception as exc:
+            logger.exception("Unhandled error in /chat/stream", exc_info=exc)
+            yield (
+                json.dumps(
+                    {"type": "error", "detail": "Unable to generate a response right now."},
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+
+    return StreamingResponse(
+        ndjson_generator(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+async def _build_tts_response(
+    text: str,
+    language: Optional[str],
+    voice_profile: Optional[str],
+    speech_rate: float,
+) -> StreamingResponse:
+    audio_stream = synthesize_tts_stream(
+        text=text,
+        language=language,
+        voice_profile=voice_profile,
+        speech_rate=speech_rate,
+    )
+    iterator = audio_stream.__aiter__()
+    try:
+        first_chunk = await iterator.__anext__()
+    except StopAsyncIteration:
+        raise TTSError("No audio generated.")
+
+    async def mp3_generator():
+        yield first_chunk
+        async for chunk in iterator:
+            yield chunk
+
+    return StreamingResponse(
+        mp3_generator(),
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "public, max-age=300", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/tts", tags=["Voice"])
+async def synthesize_speech_post(payload: TTSRequest) -> StreamingResponse:
+    try:
+        return await _build_tts_response(
+            text=payload.text,
+            language=payload.language,
+            voice_profile=payload.voice_profile,
+            speech_rate=payload.speech_rate,
+        )
+    except TTSError as exc:
+        raise AIServiceUnavailableError(str(exc)) from exc
+
+
+@app.get("/tts", tags=["Voice"])
+async def synthesize_speech_get(
+    text: str = Query(..., min_length=1, max_length=MAX_TTS_TEXT_LENGTH),
+    language: Optional[str] = Query(default="english"),
+    voice_profile: Optional[str] = Query(default="female"),
+    speech_rate: float = Query(default=1.0, ge=0.7, le=1.5),
+) -> StreamingResponse:
+    cleaned = text.strip()
+    if not cleaned:
+        raise InvalidInputError("text cannot be empty or whitespace only.")
+    try:
+        return await _build_tts_response(
+            text=cleaned,
+            language=language,
+            voice_profile=voice_profile,
+            speech_rate=speech_rate,
+        )
+    except TTSError as exc:
+        raise AIServiceUnavailableError(str(exc)) from exc
 
 
 if __name__ == "__main__":

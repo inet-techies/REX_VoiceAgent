@@ -77,11 +77,12 @@ _CROSS_LINGUAL_EXPANSIONS: Sequence[Tuple[Tuple[str, ...], str]] = (
     (
         (
             "overview", "about", "company", "founded", "established", "started",
-            "when", "iso", "certification", "mission", "vision", "values",
+            "iso", "certification", "mission", "vision", "values",
             "turnover", "statistics", "employees", "states", "citizens",
             "நிறுவன", "தொடங்க", "எப்போது", "பற்றி", "நிறுவப்பட்டது", "சான்றிதழ்",
             "niruvanam", "eppo", "eppothu", "pathi", "pathina", "pannanga",
             "कंपनी", "कब", "शुरू", "स्थापना", "स्थापित", "बारे", "मिशन", "विजन",
+            "kab", "shuru", "baare", "jankari",
         ),
         "company overview founded established 2008 chennai iso 27001 certification mission vision statistics",
     ),
@@ -92,6 +93,7 @@ _CROSS_LINGUAL_EXPANSIONS: Sequence[Tuple[Tuple[str, ...], str]] = (
             "தலைவ", "நிறுவனர்", "யார்", "நிர்வாக", "இயக்குநர்", "குழு",
             "yaar", "yaaru", "thalaivar",
             "संस्थापक", "सीईओ", "कौन", "निदेशक", "प्रमुख", "नेतृत्व", "टीम",
+            "kaun", "sansthapak",
         ),
         "leadership team founder ceo managing director gajapathy chakaravarthy prabakar natarajan",
     ),
@@ -99,12 +101,15 @@ _CROSS_LINGUAL_EXPANSIONS: Sequence[Tuple[Tuple[str, ...], str]] = (
         (
             "contact", "email", "mail", "phone", "call", "number", "address",
             "office", "location", "headquarters", "hq", "branch", "reach",
+            "sunday", "monday", "saturday", "weekend", "weekday", "timing", "timings",
+            "hours", "open", "closed", "visit", "walk", "walkin",
             "chennai", "bangalore", "trichy", "kannur", "sultanpur", "chitrakoot",
             "தொடர்பு", "முகவரி", "அலுவலக", "எண்", "மின்னஞ்சல்", "எங்கே", "போன்",
             "enga", "engae", "iruku", "irukku", "mugavari", "number",
             "संपर्क", "पता", "ऑफिस", "कार्यालय", "फ़ोन", "फोन", "ईमेल", "नंबर", "कहाँ",
+            "pata", "kahan", "kaha", "karyalaya", "mukhyalay", "sampark",
         ),
-        "contact information office location headquarters address email inetcsc phone 044 6644 0666 chennai arumbakkam",
+        "contact information office location headquarters address email inetcsc phone 044 6644 0666 mon sat 9 00 am 6 00 pm chennai arumbakkam",
     ),
     (
         (
@@ -114,12 +119,13 @@ _CROSS_LINGUAL_EXPANSIONS: Sequence[Tuple[Tuple[str, ...], str]] = (
             "சேவை", "தேர்தல்", "தேர்வு", "போர்ட்டல்", "கண்காணிப்பு",
             "sevai", "sevaigal", "portal",
             "सेवा", "सेवाएं", "चुनाव", "परीक्षा", "निगरानी", "पोर्टल",
+            "seva", "sevayein", "sevaen", "suvidha", "chunav",
         ),
         "core service solution corpzee portal surveillance video analytics biometric election oversight examination smart city",
     ),
     (
         (
-            "project", "case", "vms", "vts", "evm", "frs", "csc", "paccs",
+            "project", "vms", "vts", "evm", "frs", "csc", "paccs",
             "pds", "land", "telemedicine", "sdc", "sdwan", "iot", "mamallapuram",
             "திட்ட", "திட்டங்கள்",
             "thittam",
@@ -130,10 +136,11 @@ _CROSS_LINGUAL_EXPANSIONS: Sequence[Tuple[Tuple[str, ...], str]] = (
     (
         (
             "career", "job", "hiring", "position", "opening", "vacancy",
-            "apply", "engineer", "designer", "manager", "salary", "pay",
+            "apply", "interview", "engineer", "designer", "manager", "salary", "pay",
             "வேலை", "பணி", "சம்பளம்", "நியமனம்",
             "velai", "velaivaipu",
             "नौकरी", "करियर", "भर्ती", "पद", "वेतन", "सैलरी",
+            "naukri", "bharti", "vetan",
         ),
         "career open position full time hiring senior full stack engineer ai ml ui ux designer project manager",
     ),
@@ -163,9 +170,9 @@ _CROSS_LINGUAL_EXPANSIONS: Sequence[Tuple[Tuple[str, ...], str]] = (
     ),
     (
         (
-            "why", "choose", "edge", "advantage", "noc", "soc", "24",
+            "edge", "advantage", "noc", "soc",
             "ஏன்", "சிறப்பு", "பாதுகாப்பு",
-            "क्यों", "विशेषता", "सुरक्षा",
+            "विशेषता", "सुरक्षा",
         ),
         "why choose inet edge government expertise rapid deployment data security iso 27001 24 noc soc",
     ),
@@ -304,6 +311,22 @@ def _resolve_default_kb_path() -> Path:
         return DEFAULT_KB_PATH
     candidate = Path(raw)
     return candidate if candidate.is_absolute() else (ROOT_DIR / candidate).resolve()
+
+
+def _compact_kb_text(text: str) -> str:
+    """Strip markdown symbols into clean plaintext lines to minimize LLM prompt tokens."""
+    lines: List[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line == "---":
+            continue
+        line = re.sub(r"^#{1,6}\s+", "", line)
+        line = re.sub(r"^[-*]\s+", "", line)
+        line = line.replace("**", "").replace("`", "")
+        line = re.sub(r"\s{2,}", " ", line).strip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
 
 
 class InMemoryKnowledgeRetriever:
@@ -512,16 +535,18 @@ class InMemoryKnowledgeRetriever:
         selected_headings: List[str] = []
         total_len = 0
         contact_included = False
-        budget = max(240, max_chars - len(CONTACT_FALLBACK_SNIPPET) - 4)
+        compact_hits = [(_compact_kb_text(chunk.text) or chunk.text, chunk) for _, _, chunk in strong_hits]
+        has_contact_in_hits = any("info@inetcsc.com" in ctext for ctext, _ in compact_hits)
+        budget = max_chars if has_contact_in_hits else max(240, max_chars - len(CONTACT_FALLBACK_SNIPPET) - 4)
 
-        for _, _, chunk in strong_hits:
+        for compact_text, chunk in compact_hits:
             remaining = budget - total_len
-            if remaining < 220 and selected_blocks:
+            if remaining < 120 and selected_blocks:
                 break
             piece = (
-                chunk.text
-                if len(chunk.text) <= remaining
-                else (chunk.text[:remaining].rsplit("\n", 1)[0].rstrip() or chunk.text[:remaining])
+                compact_text
+                if len(compact_text) <= remaining
+                else (compact_text[:remaining].rsplit("\n", 1)[0].rstrip() or compact_text[:remaining])
             )
             selected_blocks.append(piece)
             selected_headings.append(chunk.heading)

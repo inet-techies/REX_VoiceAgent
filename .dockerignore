@@ -1,0 +1,16 @@
+.git
+.gitignore
+.env
+.env.*
+venv
+__pycache__
+*.pyc
+*.pyo
+frontend/node_modules
+frontend/dist
+ai-service/models/*.gguf
+ai-service/models/*.part
+docs
+scripts
+backend/tests
+

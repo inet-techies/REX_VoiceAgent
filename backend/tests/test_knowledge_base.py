@@ -167,6 +167,7 @@ class TestSingleSwitchProviders(unittest.TestCase):
                 "AI_API_KEY": "",
                 "AI_TIMEOUT_SECONDS": "15",
                 "KB_ENABLED": "true",
+                "LOCAL_KB_FASTPATH": "false",
             }
             with patch.dict(os.environ, env_overrides, clear=False):
                 with TestClient(backend_main.app) as client:
@@ -257,7 +258,7 @@ class TestSingleSwitchProviders(unittest.TestCase):
                     self.assertEqual(res_mock.json()["detected_language"], "tamil")
                     self.assertIn("சென்னை", res_mock.json()["ai_response"])
 
-                    # 7. Fast greeting bypasses upstream + repeated question hits RAM cache
+                    # 7. Fast greeting bypasses upstream + filler-normalized question hits RAM cache
                     before_count = len(state.requests)
                     os.environ["AI_PROVIDER"] = "local_qwen"
                     res_greet = client.post("/chat", json={"customer_message": "hiiiii"})
@@ -267,10 +268,83 @@ class TestSingleSwitchProviders(unittest.TestCase):
 
                     res_repeat = client.post(
                         "/chat",
-                        json={"customer_message": "Where is your Chennai office located?"},
+                        json={"customer_message": "Please tell me where is your Chennai office located"},
                     )
                     self.assertEqual(res_repeat.status_code, 200)
                     self.assertEqual(len(state.requests), before_count)
+
+                    # 8. Streaming endpoint /chat/stream returns NDJSON events cleanly
+                    with client.stream(
+                        "POST",
+                        "/chat/stream",
+                        json={"customer_message": "tell me where is your Chennai office located?"},
+                    ) as stream_resp:
+                        self.assertEqual(stream_resp.status_code, 200)
+                        body = "".join(stream_resp.iter_text())
+                        self.assertIn('"type": "done"', body)
+                        self.assertIn("Arumbakkam", body)
+
+                    # 9. Romanized Hindi ("aap ka naaam kya hai") responds in Hindi instantaneously
+                    res_hindi_id = client.post(
+                        "/chat",
+                        json={"customer_message": "aap ka naaam kya hai"},
+                    )
+                    self.assertEqual(res_hindi_id.status_code, 200)
+                    self.assertEqual(res_hindi_id.json()["detected_language"], "hindi")
+                    self.assertIn("REX", res_hindi_id.json()["ai_response"])
+                    self.assertEqual(len(state.requests), before_count)
+
+                    # 10. Explicit language request & LOCAL_KB_FASTPATH respond in exact Hindi/Tamil
+                    res_talk_hi = client.post(
+                        "/chat",
+                        json={"customer_message": "talk in hindi"},
+                    )
+                    self.assertEqual(res_talk_hi.status_code, 200)
+                    self.assertEqual(res_talk_hi.json()["detected_language"], "hindi")
+                    self.assertIn("हिंदी", res_talk_hi.json()["ai_response"])
+
+                    os.environ["LOCAL_KB_FASTPATH"] = "true"
+                    res_kb_hi = client.post(
+                        "/chat",
+                        json={"customer_message": "office kahan hai batao"},
+                    )
+                    self.assertEqual(res_kb_hi.status_code, 200)
+                    self.assertEqual(res_kb_hi.json()["detected_language"], "hindi")
+                    self.assertIn("चेन्नई", res_kb_hi.json()["ai_response"])
+                    self.assertEqual(len(state.requests), before_count)
+
+                    # 11. Specific schedule query ("can i come on sunday") retrieves Contact Mon-Sat hours cleanly
+                    os.environ["LOCAL_KB_FASTPATH"] = "false"
+                    res_sunday = client.post(
+                        "/chat",
+                        json={"customer_message": "when can i attend the walk can i come on sunday"},
+                    )
+                    self.assertEqual(res_sunday.status_code, 200)
+                    self.assertGreater(len(state.requests), before_count)
+                    _, _, sunday_payload = state.requests[-1]
+                    self.assertIn("Mon", sunday_payload["messages"][1]["content"])
+                    self.assertNotIn("Founded: 2008", sunday_payload["messages"][1]["content"])
+
+                    os.environ["LOCAL_KB_FASTPATH"] = "true"
+                    res_sunday_fast = client.post(
+                        "/chat",
+                        json={"customer_message": "can i visit office on sunday for walk-in?"},
+                    )
+                    self.assertEqual(res_sunday_fast.status_code, 200)
+                    self.assertIn("Monday to Saturday", res_sunday_fast.json()["ai_response"])
+                    self.assertIn("Sunday", res_sunday_fast.json()["ai_response"])
+
+                    # 12. Off-topic / unintelligible Hindi on 0.5B returns clean Hindi clarification instead of garbage loop
+                    os.environ["LOCAL_AI_MODEL"] = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+                    before_err = len(state.requests)
+                    res_unclear_hi = client.post(
+                        "/chat",
+                        json={"customer_message": "aap kis katche meh padutha hoon"},
+                    )
+                    self.assertEqual(res_unclear_hi.status_code, 200)
+                    self.assertEqual(res_unclear_hi.json()["detected_language"], "hindi")
+                    self.assertIn("044 6644 0666", res_unclear_hi.json()["ai_response"])
+                    self.assertEqual(len(state.requests), before_err)
         finally:
             server.shutdown()
             server.server_close()
@@ -375,7 +449,14 @@ class TestLanguageDetectionAndVerification(unittest.TestCase):
         self.assertEqual(detect_language("வணக்கம், உங்கள் அலுவலகம் எங்கே உள்ளது?"), "tamil")
         self.assertEqual(detect_language("Vanakkam bro, Chennai office enga iruku?"), "tanglish")
         self.assertEqual(detect_language("नमस्ते, आपका ऑफिस कहां है?"), "hindi")
+        self.assertEqual(detect_language("aap ka naaam kya hai"), "hindi")
+        self.assertEqual(detect_language("namaste"), "hindi")
+        self.assertEqual(detect_language("office kahan hai batao"), "hindi")
         self.assertEqual(detect_language("What AI solutions do you provide?"), "english")
+
+        lang_hi, mixed_hi = analyze_language("I-NET company ka office kahan hai?")
+        self.assertEqual(lang_hi, "hindi")
+        self.assertTrue(mixed_hi)
 
         lang, is_mixed = analyze_language("I-NET office address enga iruku sollunga please")
         self.assertEqual(lang, "tanglish")
@@ -447,6 +528,31 @@ class TestAiServiceApp(unittest.TestCase):
                     self.assertEqual(ok_chat.status_code, 200)
                     self.assertEqual(ok_chat.json()["response"], "Chennai Arumbakkam")
 
+                class DummyStreamingLlama:
+                    def create_chat_completion(self, messages, max_tokens, temperature, stream=False):
+                        if stream:
+                            yield {"choices": [{"delta": {"content": "Chennai "}, "finish_reason": None}]}
+                            yield {"choices": [{"delta": {"content": "Arumbakkam"}, "finish_reason": "stop"}]}
+                            return
+                        return {
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Chennai Arumbakkam"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 20, "completion_tokens": 2},
+                        }
+
+                ai_mod.runtime.llm = DummyStreamingLlama()
+                with TestClient(ai_mod.app) as client_stream:
+                    with client_stream.stream(
+                        "POST",
+                        "/v1/chat/completions",
+                        headers={"Authorization": "Bearer test-local-secret"},
+                        json={"messages": [{"role": "user", "content": "Office?"}], "stream": True},
+                    ) as sse_resp:
+                        self.assertEqual(sse_resp.status_code, 200)
+                        sse_body = "".join(sse_resp.iter_text())
+                        self.assertIn("data: ", sse_body)
+                        self.assertIn("Chennai ", sse_body)
+                        self.assertIn("[DONE]", sse_body)
+
                 # Degraded state when model is not loaded
                 ai_mod.runtime.llm = None
                 ai_mod.runtime.load_error = "Missing test weights"
@@ -459,6 +565,81 @@ class TestAiServiceApp(unittest.TestCase):
                         json={"messages": [{"role": "user", "content": "hi"}]},
                     )
                     self.assertEqual(chat_down.status_code, 503)
+
+
+class TestNaturalVoiceAndHumanSlangTTS(unittest.TestCase):
+    def test_speech_text_normalization_and_voice_resolution(self) -> None:
+        from backend.ai_engine import _humanize_spoken_reply
+        from backend.tts import prepare_speech_text, resolve_voice_config
+
+        cleaned = _humanize_spoken_reply(
+            "As an AI language model, **Yes!**\n- Email info@inetcsc.com\n- Call 044 6644 0666"
+        )
+        self.assertNotIn("As an AI", cleaned)
+        self.assertNotIn("**", cleaned)
+
+        spoken = prepare_speech_text("**I-NET** is open — mail info@inetcsc.com or call 044 6644 0666 at 99% speed.")
+        self.assertIn("I Net", spoken)
+        self.assertIn("info at inet csc dot com", spoken)
+        self.assertIn("044, 6644, 0666", spoken)
+        self.assertIn("99 percent", spoken)
+        self.assertNotIn("**", spoken)
+
+        v_en_f, _, _ = resolve_voice_config("english", "female", 1.0)
+        v_en_m, _, _ = resolve_voice_config("english", "male", 1.0)
+        v_baby, _, _ = resolve_voice_config("english", "baby", 1.0)
+        v_hi_f, _, _ = resolve_voice_config("hindi", "female", 1.0)
+        v_ta_m, _, _ = resolve_voice_config("tamil", "male", 1.0)
+        self.assertEqual(v_en_f, "en-IN-NeerjaExpressiveNeural")
+        self.assertEqual(v_en_m, "en-IN-PrabhatNeural")
+        self.assertEqual(v_baby, "en-US-AnaNeural")
+        self.assertEqual(v_hi_f, "hi-IN-SwaraNeural")
+        self.assertEqual(v_ta_m, "ta-IN-ValluvarNeural")
+
+    def test_backend_tts_endpoints_stream_and_validate(self) -> None:
+        from backend import tts as backend_tts
+
+        captured_calls = []
+
+        class DummyCommunicate:
+            def __init__(self, text: str, voice: str, rate: str = "+0%", pitch: str = "+0Hz") -> None:
+                captured_calls.append((text, voice, rate, pitch))
+
+            async def stream(self):
+                yield {"type": "audio", "data": b"ID3-FAKE-MP3-BYTES"}
+
+        backend_tts._AUDIO_CACHE.clear()
+        with patch.object(backend_tts.edge_tts, "Communicate", DummyCommunicate):
+            with TestClient(backend_main.app) as client:
+                post_ok = client.post(
+                    "/tts",
+                    json={
+                        "text": "Hey! I-NET is in Chennai.",
+                        "language": "english",
+                        "voice_profile": "female",
+                        "speech_rate": 1.0,
+                    },
+                )
+                self.assertEqual(post_ok.status_code, 200)
+                self.assertTrue(post_ok.headers["content-type"].startswith("audio/mpeg"))
+                self.assertEqual(post_ok.content, b"ID3-FAKE-MP3-BYTES")
+                self.assertEqual(captured_calls[-1][1], "en-IN-NeerjaExpressiveNeural")
+                self.assertIn("I Net", captured_calls[-1][0])
+
+                get_ok = client.get(
+                    "/tts",
+                    params={
+                        "text": "अरे हाँ भाई!",
+                        "language": "hindi",
+                        "voice_profile": "male",
+                    },
+                )
+                self.assertEqual(get_ok.status_code, 200)
+                self.assertEqual(get_ok.content, b"ID3-FAKE-MP3-BYTES")
+                self.assertEqual(captured_calls[-1][1], "hi-IN-MadhurNeural")
+
+                blank_bad = client.post("/tts", json={"text": "   "})
+                self.assertEqual(blank_bad.status_code, 422)
 
 
 if __name__ == "__main__":

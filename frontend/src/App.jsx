@@ -36,7 +36,7 @@ function createInitialMessages() {
     {
       id: "welcome-ai",
       sender: "ai",
-      text: "Hello! I am REX, the multilingual AI voice assistant for I-NET Secure Labs. Click Start Call to speak in English, Tamil, Tanglish, or Hindi—or type your question below.",
+      text: "Hey there! I'm Rex from I-NET — hit Start Call and talk to me in English, Tamil, Tanglish, or Hindi, or just type your question below!",
       detectedLanguage: "english",
       latencyMs: null,
       timestamp: "Ready",
@@ -91,6 +91,13 @@ export default function App() {
 
   function handleAppendMessage(msg) {
     setMessages((prev) => [...prev, msg]);
+  }
+
+  function handleUpdateMessage(messageId, patch) {
+    if (!messageId) return;
+    setMessages((prev) =>
+      prev.map((m) => (m.id === messageId ? { ...m, ...patch } : m))
+    );
   }
 
   function handleMarkMessageInterrupted(messageId) {
@@ -196,6 +203,7 @@ export default function App() {
             <LiveConversationsPage
               messages={messages}
               onAppendMessages={handleAppendMessage}
+              onUpdateMessage={handleUpdateMessage}
               onMarkMessageInterrupted={handleMarkMessageInterrupted}
               onClearChat={handleClearChat}
               selectedLanguage={selectedLanguage}
